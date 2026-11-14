@@ -28,13 +28,15 @@ if sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
     except Exception:
         pass
 
-# Import core JioMart fetcher
+# Import core JioMart fetcher and deal differ
 try:
     from jiomart_fetcher import JioMartProductFetcher, Colors
+    from deal_differ import analyze_and_update_deals
 except ImportError:
     # If running from a different directory, add parent dir to path
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from jiomart_fetcher import JioMartProductFetcher, Colors
+    from deal_differ import analyze_and_update_deals
 
 
 def load_env_file(filepath: str = ".env") -> None:
@@ -241,16 +243,27 @@ def broadcast_deals(
 
     # 1. Fetch products
     fetcher = JioMartProductFetcher(pincode=target_pin)
+    fetch_pool_size = max(limit * 3, 100)
     result = fetcher.fetch_products(
         department=department,
         sort_on="discount_dsc",
-        limit=limit,
+        limit=fetch_pool_size,
         min_discount=min_discount,
         in_stock_only=in_stock_only
     )
 
-    products = result.get("products", [])
-    print(f"{Colors.GREEN}✓ Fetched {len(products)} deals matching criteria (≥{min_discount}% discount).{Colors.RESET}")
+    raw_products = result.get("products", [])
+    print(f"{Colors.GREEN}✓ Fetched {len(raw_products)} raw items matching criteria (≥{min_discount}% discount).{Colors.RESET}")
+
+    # Pass through deal analyzer to suppress static unbranded pooja/home deals
+    pin_for_diff = fetcher.location_info.get("pincode") or target_pin or "560045"
+    main_deals, home_pool, pooja_pool, stale = analyze_and_update_deals(
+        raw_products,
+        pincode=pin_for_diff,
+        commit_alerts=False
+    )
+    products = main_deals[:limit]
+    print(f"{Colors.GREEN}✓ Filtered to {len(products)} active deals (suppressed static category clutter).{Colors.RESET}")
 
     # 2. Format Telegram message
     messages = format_deal_messages(

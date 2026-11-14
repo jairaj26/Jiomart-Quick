@@ -7,9 +7,9 @@ A standalone, interactive Telegram Bot that:
 1. Greets users on /start and dynamically saves their 6-digit delivery PIN.
 2. Supports interactive Category Buttons (Atta/Rice/Oil, Snacks, Kitchen, Electronics).
 3. Supports /more pagination, /search <keyword>, and category commands.
-4. Automatically runs 5 times a day (12:05 AM, 6 AM, 12 PM, 4 PM, 8 PM IST).
-5. Uses smart deal diffing and a Two-Tier Alert Cycle (Daily 12:05 AM Master Digest
-   and Intra-Day Flash Price Drops).
+4. Automatically runs hourly (2 minutes past every hour IST).
+5. Uses smart deal diffing and a Two-Tier Alert Cycle (Daily 12:02 AM Master Digest
+   and Hourly Radar Price Drops).
 =============================================================================
 """
 
@@ -22,7 +22,7 @@ import threading
 import urllib.request
 import urllib.parse
 import urllib.error
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
 
 # Ensure UTF-8 output
 if sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
@@ -49,7 +49,8 @@ from database import (
     remove_blocked_keyword,
     get_blocked_keywords,
     is_slot_executed,
-    record_slot_execution
+    record_slot_execution,
+    DEFAULT_BLOCKED_KEYWORDS
 )
 from deal_differ import (
     analyze_and_update_deals,
@@ -144,21 +145,36 @@ def send_message(
     disable_web_page_preview: bool = True,
     reply_markup: Optional[Dict[str, Any]] = None
 ) -> bool:
-    """Sends a Telegram message to a specific chat/user with clean chunking and buttons."""
+    """Sends a Telegram message to a specific chat/user with clean paragraph chunking and buttons."""
     if len(text) <= 4000:
         chunks = [text]
     else:
         chunks = []
-        lines = text.split("\n")
+        blocks = text.split("\n\n")
         curr = ""
-        for line in lines:
-            if len(curr) + len(line) > 3800:
-                chunks.append(curr)
-                curr = line + "\n"
+        for block in blocks:
+            # If an individual block exceeds 3800, safely fall back to line splitting
+            if len(block) > 3800:
+                if curr:
+                    chunks.append(curr.rstrip())
+                    curr = ""
+                for line in block.split("\n"):
+                    if len(curr) + len(line) + 1 > 3800:
+                        chunks.append(curr.rstrip())
+                        curr = line + "\n"
+                    else:
+                        curr += line + "\n"
+                continue
+
+            candidate = f"{curr}\n\n{block}" if curr else block
+            if len(candidate) > 3800:
+                if curr:
+                    chunks.append(curr.rstrip())
+                curr = block
             else:
-                curr += line + "\n"
+                curr = candidate
         if curr:
-            chunks.append(curr)
+            chunks.append(curr.rstrip())
 
     success = True
     for idx, chunk in enumerate(chunks):
@@ -211,6 +227,12 @@ def handle_show_pool_deals(user_id: int, pool_key: str) -> None:
         "pooja": "🪔 Pooja, Festive & Seasonal Deals"
     }
     title = title_map.get(pool_key, "Deals")
+
+    # Apply blocked keywords filter (exempting default pooja keywords for pooja pool)
+    blocked_kws = get_blocked_keywords(user_id)
+    if pool_key == "pooja":
+        blocked_kws = [k for k in blocked_kws if k not in DEFAULT_BLOCKED_KEYWORDS]
+    products = filter_blocked_products(products, blocked_kws)
 
     if not products:
         send_message(user_id, f"ℹ️ No {title} currently available in this scan.")
@@ -375,7 +397,7 @@ def handle_set_pincode(user_id: int, pincode_str: str) -> None:
         f"✅ <b>Location Saved Successfully!</b>\n\n"
         f"📍 <b>City:</b> {escape_html(city)}, {escape_html(state)}\n"
         f"📮 <b>PIN Code:</b> <code>{pincode_str}</code>\n"
-        f"⏰ <b>Scheduled Alerts:</b> Active at 12:05 AM (Master Digest) & 6 AM, 12 PM, 4 PM, 8 PM (Flash Deals).\n\n"
+        f"⏰ <b>Scheduled Alerts:</b> Active at 12:02 AM (Daily Master Digest) & Hourly Radar (:02 past every hour IST).\n\n"
         f"⚡ <i>Fetching top deals for your location right now...</i>"
     )
     send_message(user_id, msg)
@@ -384,14 +406,22 @@ def handle_set_pincode(user_id: int, pincode_str: str) -> None:
     handle_fetch_deals(user_id, target_pincode=pincode_str, category_code="cat_all", page_start=1)
 
 
-# In-memory fetcher cache for instant response
-FETCHER_CACHE: Dict[str, JioMartProductFetcher] = {}
+# In-memory fetcher cache with TTL and thread-safe lock
+FETCHER_CACHE: Dict[str, Tuple[float, JioMartProductFetcher]] = {}
+FETCHER_CACHE_LOCK = threading.Lock()
+FETCHER_CACHE_TTL = 6 * 3600  # 6 hours
 
 def get_cached_fetcher(pincode: str) -> JioMartProductFetcher:
     """Returns a cached JioMartProductFetcher instance to avoid re-resolving logistics."""
-    if pincode not in FETCHER_CACHE:
-        FETCHER_CACHE[pincode] = JioMartProductFetcher(pincode=pincode)
-    return FETCHER_CACHE[pincode]
+    now = time.time()
+    with FETCHER_CACHE_LOCK:
+        if pincode in FETCHER_CACHE:
+            ts, fetcher = FETCHER_CACHE[pincode]
+            if now - ts < FETCHER_CACHE_TTL:
+                return fetcher
+        fetcher = JioMartProductFetcher(pincode=pincode)
+        FETCHER_CACHE[pincode] = (now, fetcher)
+        return fetcher
 
 
 def send_chat_action(chat_id: int, action: str = "typing") -> None:
@@ -399,12 +429,13 @@ def send_chat_action(chat_id: int, action: str = "typing") -> None:
     call_telegram_api("sendChatAction", {"chat_id": chat_id, "action": action})
 
 
-CATEGORY_SEARCH_TERMS = {
-    "cat_atta": "atta dal rice oil ghee flour pulse grain",
-    "cat_snacks": "dry fruit almond cashew snack biscuit chocolate tea coffee",
-    "cat_kitchen": "chopper cookware bottle container pan cleaning utensil",
-    "cat_personal": "soap shampoo facewash toothpaste cream lotion bodywash",
-    "cat_general": "pooja rakhi festival festive agarbatti"
+CATEGORY_L1_SLUGS = {
+    "cat_atta": "cooking-essentials",
+    "cat_snacks": "biscuits-drinks-packaged-foods||fresh-l1",
+    "cat_kitchen": "home||kitchenware-l1||tableware-l1||disposables",
+    "cat_personal": "personal-care||beauty||mom-baby-care",
+    "cat_general": "school-office-stationery||home",
+    "cat_electronics": ""
 }
 
 
@@ -432,32 +463,38 @@ def handle_fetch_deals(
     # Update navigation state in DB
     set_user_nav_state(user_id, page=page_start, category=category_code, query=query or "")
 
-    # Determine department and category-specific query
+    # Determine department, category slug, and search query
     department = "electronics" if category_code == "cat_electronics" else "groceries"
-    api_query = query if query else CATEGORY_SEARCH_TERMS.get(category_code)
+    api_query = query.strip() if query else None
+    category_slug = CATEGORY_L1_SLUGS.get(category_code) if (not api_query and category_code != "cat_all") else None
 
-    # For specific staple categories (Atta, Rice, etc.), adjust min_discount if set to 60%
+    # For search queries or staple categories, adjust discount floor appropriately
     effective_min_discount = user_min_discount
-    if category_code in ["cat_atta", "cat_snacks"] and not query:
+    if api_query:
+        effective_min_discount = min(user_min_discount, 10.0)
+    elif category_code in ["cat_atta", "cat_snacks"]:
         effective_min_discount = min(user_min_discount, 20.0)
 
     fetcher = get_cached_fetcher(pincode)
     result = fetcher.fetch_products(
         department=department,
         sort_on="discount_dsc",
-        limit=100,
+        limit=500,
         page_start=page_start,
         max_pages=10,
+        category=category_slug,
         query=api_query,
-        min_discount=effective_min_discount if (not query or effective_min_discount < 50.0) else None,
+        min_discount=effective_min_discount,
         in_stock_only=True
     )
 
     all_products = result.get("products", [])
     city = fetcher.location_info.get("city", "Bengaluru")
 
-    # Analyze & update database history with hybrid 7-day cooldown
-    main_deals, home_pool, pooja_pool, stale = analyze_and_update_deals(all_products, pincode)
+    # Analyze & update database history with hybrid 7-day cooldown (commit_alerts=False for on-demand user browsing)
+    main_deals, home_pool, pooja_pool, stale = analyze_and_update_deals(
+        all_products, pincode, commit_alerts=False
+    )
 
     # Cache secondary category pools for instant user access via inline buttons
     USER_DEAL_POOLS[user_id] = {
@@ -473,8 +510,10 @@ def handle_fetch_deals(
     else:
         products = main_deals
 
-    # Apply user's blocked keywords filter (e.g. rakhi, pooja)
+    # Apply user's blocked keywords filter (exempting default pooja keywords for cat_general)
     blocked_kws = get_blocked_keywords(user_id)
+    if category_code == "cat_general":
+        blocked_kws = [k for k in blocked_kws if k not in DEFAULT_BLOCKED_KEYWORDS]
     products = filter_blocked_products(products, blocked_kws)
 
     cat_title = CATEGORY_MAP.get(category_code, "Top Deals")
@@ -590,7 +629,7 @@ def handle_status(user_id: int) -> None:
     # Next upcoming interval
     curr_hour = ist_now.hour
     curr_min = ist_now.minute
-    next_slot = "12:05 AM (Tomorrow)"
+    next_slot = "12:02 AM (Tomorrow)"
     for slot_name, h, m, _ in SCHEDULED_SLOTS:
         if (h > curr_hour) or (h == curr_hour and m > curr_min):
             ampm = "AM" if h < 12 else "PM"
@@ -680,8 +719,8 @@ def handle_help(user_id: int) -> None:
         f"• <code>/pincode &lt;pin&gt;</code> — Update delivery location\n"
         f"• <code>/pause</code> / <code>/resume</code> — Toggle scheduled alerts\n\n"
         f"⏰ <b>Broadcast Schedule:</b>\n"
-        f"• <b>12:05 AM IST:</b> Daily Master Digest (All Top Deals)\n"
-        f"• <b>6 AM, 12 PM, 4 PM, 8 PM IST:</b> Flash Deals"
+        f"• <b>12:02 AM IST:</b> Daily Master Digest (All Top Deals)\n"
+        f"• <b>Hourly Radar (:02 past every hour IST):</b> Fresh Price Drops & Restocks"
     )
     send_message(user_id, text, reply_markup=get_categories_inline_keyboard())
 
@@ -876,15 +915,15 @@ SCHEDULED_SLOTS = [
 def run_scheduled_broadcast(is_master_digest: bool = False, slot_key: Optional[str] = None) -> None:
     """
     Executes a scheduled broadcast across all registered unique pincodes.
-    - 12:05 AM IST (Master Digest): Resets daily tracker and sends full top deals.
-    - 6am/12pm/4pm/8pm (Flash Deals): Sends fresh price drops or current active top deals.
+    - 12:02 AM IST (Master Digest): Resets daily tracker and sends full top deals.
+    - Hourly (:02 past every hour IST): Sends fresh price drops or active deal alerts.
     """
     global LAST_BROADCAST_TIME, LAST_BROADCAST_INFO
     utc_now = datetime.datetime.now(datetime.timezone.utc)
     ist_now = utc_now + datetime.timedelta(hours=5, minutes=30)
     LAST_BROADCAST_TIME = ist_now.strftime("%d %b, %I:%M %p IST")
 
-    digest_type_str = "Daily Master Digest (12:05 AM)" if is_master_digest else "Flash Deals"
+    digest_type_str = "Daily Master Digest (12:02 AM)" if is_master_digest else "Hourly Radar Deals"
     print(f"\n[{ist_now.strftime('%I:%M:%S %p IST')}] ⏰ Running Scheduled Broadcast [{digest_type_str}] across unique pincodes...")
 
     pincodes = get_unique_active_pincodes()
@@ -908,7 +947,7 @@ def run_scheduled_broadcast(is_master_digest: bool = False, slot_key: Optional[s
             result = fetcher.fetch_products(
                 department="groceries",
                 sort_on="discount_dsc",
-                limit=150,
+                limit=500,
                 page_start=1,
                 max_pages=10,
                 min_discount=50.0,
@@ -917,8 +956,10 @@ def run_scheduled_broadcast(is_master_digest: bool = False, slot_key: Optional[s
             products = result.get("products", [])
             city = fetcher.location_info.get("city", "Your City")
 
-            # Run diff against historical records with hybrid 7-day cooldown
-            changed_deals, home_pool, pooja_pool, stale_deals = analyze_and_update_deals(products, pin, is_master_digest=is_master_digest)
+            # Run diff against historical records with hybrid 7-day cooldown (commit_alerts=True for scheduled run)
+            changed_deals, home_pool, pooja_pool, stale_deals = analyze_and_update_deals(
+                products, pin, is_master_digest=is_master_digest, commit_alerts=True
+            )
             print(f"[{ist_now.strftime('%I:%M:%S %p IST')}] PIN {pin}: {len(products)} total items | {len(changed_deals)} active deals | {len(home_pool)} home pool | {len(pooja_pool)} pooja pool | {len(stale_deals)} stale items.")
 
             # Broadcast to each user matching their min_discount threshold
@@ -948,7 +989,7 @@ def run_scheduled_broadcast(is_master_digest: bool = False, slot_key: Optional[s
                     header_sub = f"⚡ Fresh Price Drops & New Deals (≥{user_min_disc:.0f}% OFF)"
                     include_diff_tag = True
                 else:
-                    header_title = "JioMart Flash Deals"
+                    header_title = "JioMart Hourly Radar Deals"
                     header_sub = "⚡ Fresh Price Drops & Restocks"
                     include_diff_tag = True
 

@@ -21,6 +21,7 @@ import json
 import argparse
 import time
 import random
+import threading
 import urllib.parse
 from typing import Dict, List, Any, Optional, Tuple
 
@@ -34,12 +35,21 @@ if sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
 try:
     import requests
     HAS_REQUESTS = True
-    _SHARED_SESSION = requests.Session()
 except ImportError:
     HAS_REQUESTS = False
-    _SHARED_SESSION = None
     import urllib.request
     import urllib.error
+
+# Thread-local session storage for thread-safe concurrent HTTP requests
+_THREAD_LOCAL = threading.local()
+
+def get_http_session() -> Optional[Any]:
+    """Returns a thread-local requests.Session instance to safely isolate threads."""
+    if not HAS_REQUESTS:
+        return None
+    if not hasattr(_THREAD_LOCAL, "session"):
+        _THREAD_LOCAL.session = requests.Session()
+    return _THREAD_LOCAL.session
 
 
 # --- Configuration & Constants ---
@@ -79,14 +89,15 @@ if os.name == 'nt':
 
 
 def http_get(url: str, headers: Optional[Dict[str, str]] = None, timeout: int = 10) -> Tuple[int, Any]:
-    """Robust HTTP GET request using requests or urllib."""
+    """Robust HTTP GET request using thread-local requests session or urllib."""
     hdrs = headers.copy() if headers else {}
     if "User-Agent" not in hdrs and "user-agent" not in hdrs:
         hdrs["User-Agent"] = DEFAULT_USER_AGENT
 
-    if HAS_REQUESTS and _SHARED_SESSION is not None:
+    session = get_http_session()
+    if HAS_REQUESTS and session is not None:
         try:
-            with _SHARED_SESSION.get(url, headers=hdrs, timeout=timeout) as resp:
+            with session.get(url, headers=hdrs, timeout=timeout) as resp:
                 try:
                     data = resp.json()
                 except Exception:
@@ -350,6 +361,7 @@ class JioMartProductFetcher:
         results: List[Dict[str, Any]] = []
         page_size = min(50, limit if limit > 0 else 50)
         current_page = page_start
+        pages_fetched = 0
         total_available = 0
         next_cursor = None
 
@@ -395,13 +407,12 @@ class JioMartProductFetcher:
 
             params = {
                 "f": f_param,
-                "page_id": next_cursor if next_cursor else "*",
+                "page_id": "*",
+                "page_no": str(current_page),
                 "page_size": str(page_size),
+                "page_type": "number",
                 "sort_on": sort_on
             }
-            if current_page > 1:
-                params["page_no"] = str(current_page)
-                params["page_type"] = "number"
             if query:
                 params["q"] = query
 
@@ -439,13 +450,15 @@ class JioMartProductFetcher:
                     if limit and len(results) >= limit:
                         break
 
+            pages_fetched += 1
+
             if limit and len(results) >= limit:
                 break
 
             if not page_info.get("has_next", False):
                 break
 
-            if max_pages and current_page >= max_pages:
+            if max_pages and pages_fetched >= max_pages:
                 break
 
             current_page += 1
@@ -502,17 +515,55 @@ class JioMartProductFetcher:
             qty_unit = it.get("net-quantity-unit") or ""
             quantity_str = f"{qty_val} {qty_unit}".strip() if qty_val else ""
 
-            # Ratings
-            rating = it.get("rating", {}).get("average") if isinstance(it.get("rating"), dict) else None
+            # Ratings (handles dict or numeric float/int)
+            raw_rating = it.get("rating")
+            rating = raw_rating.get("average") if isinstance(raw_rating, dict) else raw_rating
 
-            # Categories
-            categories = []
+            # Extract category hierarchy metadata
+            hierarchy = it.get("hierarchy") or {}
+            attributes = it.get("attributes") or {}
+
+            l1_cat = hierarchy.get("l1_category", {}).get("slug", "") if isinstance(hierarchy.get("l1_category"), dict) else ""
+            l2_cat = hierarchy.get("l2_category", {}).get("slug", "") if isinstance(hierarchy.get("l2_category"), dict) else ""
+            l3_cat = hierarchy.get("l3_category", {}).get("slug", "") if isinstance(hierarchy.get("l3_category"), dict) else ""
+
+            # Collect all human-readable names from hierarchy, attributes, and categories
+            categories: List[str] = []
+
+            # 1. From hierarchy
+            for level in ["l1_category", "l2_category", "l3_category"]:
+                lvl_data = hierarchy.get(level)
+                if isinstance(lvl_data, dict) and lvl_data.get("name"):
+                    c_name = str(lvl_data["name"]).strip()
+                    if c_name and c_name not in categories:
+                        categories.append(c_name)
+
+            # 2. From attributes
+            for attr_key in ["l1-category", "l2-category", "l3-category"]:
+                attr_val = attributes.get(attr_key)
+                if isinstance(attr_val, list):
+                    for c_name in attr_val:
+                        c_str = str(c_name).strip()
+                        if c_str and c_str not in categories:
+                            categories.append(c_str)
+                elif isinstance(attr_val, str) and attr_val.strip():
+                    c_str = attr_val.strip()
+                    if c_str not in categories:
+                        categories.append(c_str)
+
+            # 3. From it.get("categories", [])
             for cat in it.get("categories", []):
                 if isinstance(cat, dict) and cat.get("name"):
-                    categories.append(cat["name"])
+                    c_str = str(cat["name"]).strip()
+                    if c_str and c_str not in categories:
+                        categories.append(c_str)
+                elif isinstance(cat, str) and cat.strip():
+                    c_str = cat.strip()
+                    if c_str not in categories:
+                        categories.append(c_str)
 
             return {
-                "uid": it.get("uid"),
+                "uid": str(it.get("uid", "")),
                 "name": name,
                 "brand": brand,
                 "effective_price": float(effective_price) if effective_price is not None else 0.0,
@@ -523,6 +574,9 @@ class JioMartProductFetcher:
                 "quantity": quantity_str,
                 "rating": rating,
                 "categories": categories,
+                "l1_slug": l1_cat,
+                "l2_slug": l2_cat,
+                "l3_slug": l3_cat,
                 "url": product_url
             }
         except Exception:

@@ -45,7 +45,7 @@ def init_db() -> None:
                 city TEXT,
                 state TEXT,
                 min_discount REAL DEFAULT 60.0,
-                deal_limit INTEGER DEFAULT 15,
+                deal_limit INTEGER DEFAULT 20,
                 is_active BOOLEAN DEFAULT 1,
                 nav_page INTEGER DEFAULT 1,
                 nav_category TEXT DEFAULT '',
@@ -126,6 +126,14 @@ def init_db() -> None:
                 info TEXT
             )
         """)
+
+        # 6. Safe cleanup & hygiene migrations
+        try:
+            cursor.execute("DELETE FROM users WHERE username IN ('test_nav', 'testuser') OR nav_category = 'cat_attar'")
+            cursor.execute("UPDATE users SET deal_limit = 20 WHERE deal_limit < 20")
+            cursor.execute("DELETE FROM product_history WHERE product_uid NOT GLOB '[0-9]*' OR product_uid GLOB '*[^0-9]*'")
+        except sqlite3.OperationalError:
+            pass
 
         conn.commit()
 

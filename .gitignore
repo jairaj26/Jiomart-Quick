@@ -2,6 +2,11 @@
 .env
 *.local
 
+# SQLite Database & State
+*.db
+*.db-journal
+*.db-wal
+
 # Python cache & build
 __pycache__/
 *.pyc
@@ -19,6 +24,7 @@ venv/
 !tsconfig.json
 scratch/
 debug/
+temp.txt
 
 # OS Specific
 .DS_Store
