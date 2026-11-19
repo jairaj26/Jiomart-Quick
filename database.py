@@ -129,6 +129,7 @@ def init_db() -> None:
 
         # 6. Safe cleanup & hygiene migrations
         try:
+            cursor.execute("DELETE FROM user_blocked_keywords WHERE keyword IN ('rakhi', 'pooja', 'puja', 'agarbatti', 'dhoop', 'toran', 'diya', 'camphor', 'kapoor', 'dani', 'aarti', 'chowki', 'thali')")
             cursor.execute("DELETE FROM users WHERE username IN ('test_nav', 'testuser') OR nav_category = 'cat_attar'")
             cursor.execute("UPDATE users SET deal_limit = 20 WHERE deal_limit < 20")
             cursor.execute("DELETE FROM product_history WHERE product_uid NOT GLOB '[0-9]*' OR product_uid GLOB '*[^0-9]*'")
@@ -391,7 +392,7 @@ def mark_products_alerted(product_uids: List[str], pincode: str, alert_date: str
 
 # --- Blocked Keywords Operations ---
 
-DEFAULT_BLOCKED_KEYWORDS = ["rakhi", "pooja", "puja", "agarbatti", "dhoop"]
+DEFAULT_BLOCKED_KEYWORDS: List[str] = []
 
 
 def add_blocked_keyword(user_id: int, keyword: str) -> bool:
@@ -423,7 +424,7 @@ def remove_blocked_keyword(user_id: int, keyword: str) -> bool:
 
 
 def get_blocked_keywords(user_id: int) -> List[str]:
-    """Retrieves all blocked keywords for a user, initializing defaults if none set."""
+    """Retrieves all blocked keywords for a user."""
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("""
@@ -432,17 +433,7 @@ def get_blocked_keywords(user_id: int) -> List[str]:
             ORDER BY keyword ASC
         """, (user_id,))
         rows = cursor.fetchall()
-        if rows:
-            return [r["keyword"] for r in rows]
-
-        # Initialize defaults for this user
-        for def_kw in DEFAULT_BLOCKED_KEYWORDS:
-            cursor.execute("""
-                INSERT OR IGNORE INTO user_blocked_keywords (user_id, keyword)
-                VALUES (?, ?)
-            """, (user_id, def_kw))
-        conn.commit()
-        return list(DEFAULT_BLOCKED_KEYWORDS)
+        return [r["keyword"] for r in rows]
 
 
 # --- Scheduler Execution History Operations ---

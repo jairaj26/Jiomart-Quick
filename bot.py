@@ -145,32 +145,22 @@ def send_message(
     disable_web_page_preview: bool = True,
     reply_markup: Optional[Dict[str, Any]] = None
 ) -> bool:
-    """Sends a Telegram message to a specific chat/user with clean paragraph chunking and buttons."""
-    if len(text) <= 4000:
+    """Sends a Telegram message to a specific chat/user with clean paragraph chunking (splitting only on double newlines) and buttons."""
+    if len(text) <= 3800:
         chunks = [text]
     else:
         chunks = []
         blocks = text.split("\n\n")
         curr = ""
         for block in blocks:
-            # If an individual block exceeds 3800, safely fall back to line splitting
-            if len(block) > 3800:
-                if curr:
-                    chunks.append(curr.rstrip())
-                    curr = ""
-                for line in block.split("\n"):
-                    if len(curr) + len(line) + 1 > 3800:
-                        chunks.append(curr.rstrip())
-                        curr = line + "\n"
-                    else:
-                        curr += line + "\n"
-                continue
-
             candidate = f"{curr}\n\n{block}" if curr else block
             if len(candidate) > 3800:
                 if curr:
                     chunks.append(curr.rstrip())
-                curr = block
+                    curr = block
+                else:
+                    chunks.append(block.rstrip())
+                    curr = ""
             else:
                 curr = candidate
         if curr:
@@ -194,63 +184,15 @@ def send_message(
     return success
 
 
-# --- Interactive Keyboards & Secondary Deals Cache ---
+# --- Interactive Keyboards ---
 
-# User secondary deal pools cache: user_id -> {"home": [...], "pooja": [...], "city": "...", "pincode": "..."}
-USER_DEAL_POOLS: Dict[int, Dict[str, Any]] = {}
-
-
-def get_more_inline_keyboard(home_count: int = 0, pooja_count: int = 0) -> Dict[str, Any]:
-    """Generates dynamic action buttons below deals: Home/Pooja shortcuts + /more."""
-    rows = []
-    pool_row = []
-    if home_count > 0:
-        pool_row.append({"text": f"🏠 Home Deals ({home_count})", "callback_data": "pool_home"})
-    if pooja_count > 0:
-        pool_row.append({"text": f"🪔 Pooja Deals ({pooja_count})", "callback_data": "pool_pooja"})
-    if pool_row:
-        rows.append(pool_row)
-
-    rows.append([{"text": "⏩ Next 10 Pages (/more)", "callback_data": "action_more"}])
-    return {"inline_keyboard": rows}
-
-
-def handle_show_pool_deals(user_id: int, pool_key: str) -> None:
-    """Instantly displays cached secondary deals (Home or Pooja) without cluttering the main feed."""
-    pool_data = USER_DEAL_POOLS.get(user_id, {})
-    products = pool_data.get(pool_key, [])
-    city = pool_data.get("city", "Bengaluru")
-    pincode = pool_data.get("pincode", "560045")
-
-    title_map = {
-        "home": "🏠 Home, Kitchen & Cleaning Deals",
-        "pooja": "🪔 Pooja, Festive & Seasonal Deals"
-    }
-    title = title_map.get(pool_key, "Deals")
-
-    # Apply blocked keywords filter (exempting default pooja keywords for pooja pool)
-    blocked_kws = get_blocked_keywords(user_id)
-    if pool_key == "pooja":
-        blocked_kws = [k for k in blocked_kws if k not in DEFAULT_BLOCKED_KEYWORDS]
-    products = filter_blocked_products(products, blocked_kws)
-
-    if not products:
-        send_message(user_id, f"ℹ️ No {title} currently available in this scan.")
-        return
-
-    msg = format_deals_list(
-        products=products[:25],
-        location_title=city,
-        pincode=pincode,
-        header_title=title,
-        header_subtitle=f"Showing {len(products[:25])} cached items from 10-page scan"
-    )
-    back_kb = {
+def get_more_inline_keyboard() -> Dict[str, Any]:
+    """Generates dynamic action buttons below deals: only /more pagination."""
+    return {
         "inline_keyboard": [
-            [{"text": "🔥 Back to Top Deals", "callback_data": "cat_all"}]
+            [{"text": "⏩ Next 10 Pages (/more)", "callback_data": "action_more"}]
         ]
     }
-    send_message(user_id, msg, reply_markup=back_kb)
 
 
 def get_categories_inline_keyboard() -> Dict[str, Any]:
@@ -318,18 +260,21 @@ def format_deals_list(
     )
 
     for item_idx, p in enumerate(products, 1):
-        name = escape_html(p.get("name", "Product"))
-        brand = escape_html(p.get("brand", ""))
+        raw_name = (p.get("name") or "Product").strip()
+        raw_brand = (p.get("brand") or "").strip()
+        if raw_brand and raw_brand.lower() != "jiomart" and not raw_name.lower().startswith(raw_brand.lower()):
+            title_text = f"<b>{escape_html(raw_brand)}</b> - {escape_html(raw_name)}"
+        else:
+            title_text = f"<b>{escape_html(raw_name)}</b>"
+
         price = p.get("effective_price", 0.0)
         mrp = p.get("mrp", 0.0)
         disc = p.get("discount_pct", 0.0)
         url = p.get("url", "")
         diff_tag = p.get("diff_tag")
 
-        brand_prefix = f"<b>{brand}</b> - " if brand and brand.lower() != "jiomart" else ""
         tag_str = f" <i>[{diff_tag}]</i>" if (include_diff_tag and diff_tag) else ""
-
-        title_line = f"<b>{item_idx}.</b> {brand_prefix}{name}{tag_str}"
+        title_line = f"<b>{item_idx}.</b> {title_text}{tag_str}"
         link_str = f" | <a href=\"{url}\">Click here</a>" if url else ""
         price_line = f"   💰 <b>₹{price:,.2f}</b> <s>₹{mrp:,.2f}</s> (<b>{disc:.0f}% OFF</b>){link_str}"
 
@@ -352,7 +297,7 @@ def handle_start(user_id: int, username: str, first_name: str) -> None:
             f"🔔 <b>Alerts:</b> {'Active (Hourly Radar)' if user.get('is_active', 1) else 'Paused'}\n\n"
             f"<b>Quick Actions:</b>\n"
             f"• <code>/deals</code> — Fetch latest top deals (with category buttons)\n"
-            f"• <code>/more</code> — Browse next 15 deals\n"
+            f"• <code>/more</code> — Browse next 10 pages\n"
             f"• <code>/search &lt;keyword&gt;</code> — Search (e.g. <code>/search atta</code>)\n"
             f"• <code>/pincode &lt;PIN&gt;</code> — Change your delivery location\n"
             f"• <code>/mindiscount &lt;%&gt;</code> — Change discount filter\n"
@@ -492,28 +437,18 @@ def handle_fetch_deals(
     city = fetcher.location_info.get("city", "Bengaluru")
 
     # Analyze & update database history with hybrid 7-day cooldown (commit_alerts=False for on-demand user browsing)
-    main_deals, home_pool, pooja_pool, stale = analyze_and_update_deals(
-        all_products, pincode, commit_alerts=False
+    main_deals, stale = analyze_and_update_deals(
+        all_products, pincode, commit_alerts=False, user_min_discount=effective_min_discount
     )
 
-    # Cache secondary category pools for instant user access via inline buttons
-    USER_DEAL_POOLS[user_id] = {
-        "home": home_pool,
-        "pooja": pooja_pool,
-        "city": city,
-        "pincode": pincode
-    }
-
-    # If general fetch, use main_deals (which suppresses static home/pooja items); if specific category, filter directly
+    # Filter to requested category or use all smart-capped main deals
     if category_code and category_code != "cat_all" and not api_query:
-        products = filter_by_category_code(all_products, category_code)
+        products = filter_by_category_code(main_deals, category_code)
     else:
         products = main_deals
 
-    # Apply user's blocked keywords filter (exempting default pooja keywords for cat_general)
+    # Apply user's blocked keywords filter
     blocked_kws = get_blocked_keywords(user_id)
-    if category_code == "cat_general":
-        blocked_kws = [k for k in blocked_kws if k not in DEFAULT_BLOCKED_KEYWORDS]
     products = filter_blocked_products(products, blocked_kws)
 
     cat_title = CATEGORY_MAP.get(category_code, "Top Deals")
@@ -529,9 +464,9 @@ def handle_fetch_deals(
 
     if not products:
         msg = (
-            f"🛒 <b>No New Price Drops Today</b>\n\n"
-            f"All deals in <b>{escape_html(cat_title)}</b> are at their previously reported prices (7-day anti-repeat filter active).\n"
-            f"💡 Tap <b>/more</b> to scan deeper pages, or check secondary categories below:"
+            f"🛒 <b>No Matching Deals Found</b>\n\n"
+            f"No deals in <b>{escape_html(cat_title)}</b> currently match your criteria.\n"
+            f"💡 Tap <b>⏩ Next 10 Pages (/more)</b> below to scan deeper, or try /categories:"
         )
     else:
         msg = format_deals_list(
@@ -542,14 +477,10 @@ def handle_fetch_deals(
             header_subtitle=header_sub
         )
 
-    # Dynamic buttons: Show Home and Pooja pool shortcuts if available in this 10-page scan
-    home_count = len(home_pool) if (category_code == "cat_all" and not query) else 0
-    pooja_count = len(pooja_pool) if (category_code == "cat_all" and not query) else 0
-
     send_message(
         user_id,
         msg,
-        reply_markup=get_more_inline_keyboard(home_count=home_count, pooja_count=pooja_count)
+        reply_markup=get_more_inline_keyboard()
     )
 
 
@@ -763,10 +694,6 @@ def process_telegram_update(update: Dict[str, Any]) -> None:
         # Show instant toast feedback so button stops loading immediately
         if data == "action_more":
             feedback_text = "⏩ Loading next 10 pages..."
-        elif data == "pool_home":
-            feedback_text = "🏠 Loading Home & Kitchen deals..."
-        elif data == "pool_pooja":
-            feedback_text = "🪔 Loading Pooja & Festive deals..."
         else:
             cat_name = CATEGORY_MAP.get(data, "deals")
             feedback_text = f"🔍 Loading {cat_name}..."
@@ -778,10 +705,6 @@ def process_telegram_update(update: Dict[str, Any]) -> None:
             handle_more_deals(user_id)
         elif data.startswith("cat_"):
             handle_fetch_deals(user_id, category_code=data, page_start=1)
-        elif data == "pool_home":
-            handle_show_pool_deals(user_id, "home")
-        elif data == "pool_pooja":
-            handle_show_pool_deals(user_id, "pooja")
         return
 
     # 2. Handle Text Messages
@@ -897,7 +820,7 @@ def process_telegram_update(update: Dict[str, Any]) -> None:
             "💡 <b>Please choose an option from the Menu ☰ or tap a category below:</b>\n\n"
             "• <code>/deals</code> — Top deals across all categories\n"
             "• <code>/categories</code> — Browse specific categories\n"
-            "• <code>/more</code> — Browse next 7 pages\n"
+            "• <code>/more</code> — Browse next 10 pages\n"
             "• <code>/search &lt;item&gt;</code> — Search products (e.g. <code>/search ghee</code>)\n"
             "• <code>/blocked</code> — Manage blocked keywords (e.g. rakhi, pooja)\n"
             "• <code>/status</code> — View bot uptime, cron pings & next alert\n"
@@ -957,26 +880,18 @@ def run_scheduled_broadcast(is_master_digest: bool = False, slot_key: Optional[s
             city = fetcher.location_info.get("city", "Your City")
 
             # Run diff against historical records with hybrid 7-day cooldown (commit_alerts=True for scheduled run)
-            changed_deals, home_pool, pooja_pool, stale_deals = analyze_and_update_deals(
-                products, pin, is_master_digest=is_master_digest, commit_alerts=True
+            changed_deals, stale_deals = analyze_and_update_deals(
+                products, pin, is_master_digest=is_master_digest, commit_alerts=True, user_min_discount=50.0
             )
-            print(f"[{ist_now.strftime('%I:%M:%S %p IST')}] PIN {pin}: {len(products)} total items | {len(changed_deals)} active deals | {len(home_pool)} home pool | {len(pooja_pool)} pooja pool | {len(stale_deals)} stale items.")
+            print(f"[{ist_now.strftime('%I:%M:%S %p IST')}] PIN {pin}: {len(products)} total items | {len(changed_deals)} active deals | {len(stale_deals)} stale items.")
 
             # Broadcast to each user matching their min_discount threshold
             for u in users:
-                # Cache secondary pools for this user (capped to top 30 to conserve container RAM)
-                USER_DEAL_POOLS[u["user_id"]] = {
-                    "home": home_pool[:30],
-                    "pooja": pooja_pool[:30],
-                    "city": city,
-                    "pincode": pin
-                }
-
                 user_min_disc = u.get("min_discount", 60.0)
                 # Only broadcast deals that are genuinely new, price-dropped, or weekly refreshed
                 user_deals = [d for d in changed_deals if d.get("discount_pct", 0) >= user_min_disc]
 
-                # Filter out user's blocked keywords (e.g. rakhi, pooja)
+                # Filter out user's blocked keywords (e.g. custom blocked keywords)
                 user_blocked_kws = get_blocked_keywords(u["user_id"])
                 clean_user_deals = filter_blocked_products(user_deals, user_blocked_kws)[:20]
 
@@ -1004,7 +919,7 @@ def run_scheduled_broadcast(is_master_digest: bool = False, slot_key: Optional[s
                 send_message(
                     u["user_id"],
                     msg,
-                    reply_markup=get_more_inline_keyboard(home_count=len(home_pool), pooja_count=len(pooja_pool))
+                    reply_markup=get_more_inline_keyboard()
                 )
                 total_broadcast_sent += len(clean_user_deals)
                 print(f"[{ist_now.strftime('%I:%M:%S %p IST')}] ✓ Sent {len(clean_user_deals)} deals to User ID: {u['user_id']} ({u.get('first_name', 'User')})")
@@ -1070,7 +985,7 @@ def start_health_server() -> None:
     try:
         from http.server import HTTPServer, BaseHTTPRequestHandler
 
-        # Cache landing HTML in memory once to eliminate file I/O on every ping
+        # Cache landing HTML and bookmarklet JS in memory
         html_bytes = b"OK"
         html_path = os.path.join(os.path.dirname(__file__), "index.html")
         if os.path.exists(html_path):
@@ -1079,6 +994,10 @@ def start_health_server() -> None:
                     html_bytes = f.read()
             except Exception:
                 pass
+
+        js_path = os.path.join(os.path.dirname(__file__), "bookmarklet", "jiomart_deals.js")
+        if not os.path.exists(js_path):
+            js_path = os.path.join(os.path.dirname(__file__), "jiomart_deals.js")
 
         class HealthHandler(BaseHTTPRequestHandler):
             def do_GET(self):
@@ -1089,9 +1008,19 @@ def start_health_server() -> None:
                 LAST_CRON_PING_TIME = ist_now.strftime("%d %b, %I:%M:%S %p IST")
 
                 # If root path requested by browser, serve cached bookmarklet page; else return lean "OK"
-                if self.path in ["/", "/index.html"]:
+                clean_path = self.path.split("?")[0].rstrip("/")
+                if clean_path in ["", "/index.html"]:
                     body = html_bytes
                     content_type = "text/html; charset=utf-8"
+                elif clean_path in ["/jiomart_deals.js", "/bookmarklet/jiomart_deals.js"]:
+                    body = b""
+                    if os.path.exists(js_path):
+                        try:
+                            with open(js_path, "rb") as f:
+                                body = f.read()
+                        except Exception:
+                            body = b"console.error('jiomart_deals.js not readable');"
+                    content_type = "application/javascript; charset=utf-8"
                 else:
                     body = b"OK"
                     content_type = "text/plain; charset=utf-8"

@@ -1,14 +1,17 @@
 /**
  * =============================================================================
- * ⚡ JioMart 70%+ Super Deals Hunter - Browser Bookmarklet
+ * ⚡ JioMart Smart Deals Hunter - Browser Bookmarklet
  * =============================================================================
  * Directly queries JioMart's Vertex API from inside jiomart.com.
  * Features:
- * - Auto-detects active PIN code / store delivery promise
- * - Filter by discount (70%+, 75%+, 80%+, 85%+)
- * - Instant Category Tabs (Staples, Snacks, Kitchen, Personal Care, Electronics, etc.)
- * - Instant Real-Time Search
- * - Responsive Slide-Over Drawer (Desktop & Mobile)
+ * - Auto-detects active PIN code from DOM / localStorage / cookies
+ * - Smart Brand & Keyword Discount Cap Engine (90% / 85% / 80% caps)
+ * - Configurable Discount Chips: 50%, 60%, 70%, 75%, 80%, 85% (default 60%)
+ * - Instant Category Tabs with hierarchy slugs & word-boundary regex
+ * - Non-destructive DOM rendering (search input never loses focus)
+ * - Pagination ("⏩ Load Next 5 Pages") beyond page 3
+ * - Multi-department support (Groceries & Electronics)
+ * - Clean XSS escaping & deduplicated brand titles
  * =============================================================================
  */
 
@@ -41,30 +44,244 @@
   const AUTH_BEARER = 'Bearer Njg1OTQ1ZjQ2YzhjN2FlZTNmM2FmNjA1OlRwS3c3d0Q5aA==';
   const DEFAULT_PINCODE = '560045';
 
+  // --- Smart Brand & Keyword Discount Cap Rules ---
+  const RULE_A_BRANDS = new Set([
+    "pan aroma", "pan aromas", "divine sutra", "house of festival",
+    "house of festival (hof)", "hof", "igp", "elite utssav", "shubhkart",
+    "om bhakti", "mangaldeep", "gerat elektro", "gsons", "anmol toys",
+    "itoys", "kiara", "ulhaas", "happy living", "le gear", "safari",
+    "lavie sport", "priority", "hammer", "nu republic", "dubstep",
+    "kratos", "motu patlu", "garfield", "paw patrol"
+  ]);
+
+  const RULE_A_KEYWORDS = [
+    "pooja", "puja", "rakhi", "toran", "shubh labh", "diya", "agarbatti",
+    "dhoop", "camphor", "kapoor", "dani", "aarti", "chowki", "thali",
+    "kumkum", "kum kum", "haldi", "roli", "chawal", "kalash", "shringar",
+    "laddu gopal", "assan", "aasan", "idol", "murti", "statue", "rangoli",
+    "bandhanwar", "mala", "havan", "incense", "decorative", "showpiece",
+    "wall hanging", "shagun",
+    "lighting chain", "string light", "fairy light", "rice light", "strip light",
+    "led light", "jhalar", "seasonal-decorations",
+    "toy", "toys", "doll", "roll cap", "slime", "balloon", "party",
+    "keychain", "bandana", "selfie stick",
+    "bedsheet", "comforter", "dohar", "pillow", "pillow cover", "cushion",
+    "curtain", "doormat", "duffle", "daypack", "backpack", "college bag",
+    "trolley", "luggage"
+  ];
+  const RULE_A_BRAND_REGEXES = Array.from(RULE_A_BRANDS).map(b => new RegExp('\\b' + b.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&') + '\\b', 'i'));
+  const RULE_A_REGEXES = RULE_A_KEYWORDS.map(kw => new RegExp('\\b' + kw.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&') + '\\b', 'i'));
+
+  const RULE_B_BRANDS = new Set([
+    "home one", "all time", "joyo", "polyset", "ratan", "mastercook",
+    "veer steel", "jayco", "my home", "myhome", "my home scrubz",
+    "my home mopz", "my home expelz", "scrubz", "chakaachak", "b vishal",
+    "anjali", "simply smart", "project eve", "glimmer"
+  ]);
+
+  const RULE_B_KEYWORDS = [
+    "chopper", "mason jar", "plastic container", "plastic basket",
+    "chopping board", "whisk", "tea strainer", "ice cube tray",
+    "soap case", "cloth clip", "hanger", "hook"
+  ];
+  const RULE_B_BRAND_REGEXES = Array.from(RULE_B_BRANDS).map(b => new RegExp('\\b' + b.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&') + '\\b', 'i'));
+  const RULE_B_REGEXES = RULE_B_KEYWORDS.map(kw => new RegExp('\\b' + kw.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&') + '\\b', 'i'));
+
+  const PRIORITY_HOME_BRANDS = [
+    "prestige", "milton", "pigeon", "hawkins", "cello",
+    "scotch-brite", "scotch brite", "borosil", "philips",
+    "wonderchef", "bajaj", "butterfly", "treo", "tupperware", "signoraware"
+  ];
+  const PRIORITY_HOME_REGEXES = PRIORITY_HOME_BRANDS.map(pb => new RegExp('\\b' + pb.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&') + '\\b', 'i'));
+
+  const RULE_C_KEYWORDS = ["olive oil", "pomace"];
+  const RULE_C_REGEXES = RULE_C_KEYWORDS.map(kw => new RegExp('\\b' + kw.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&') + '\\b', 'i'));
+
+  function matchesBrandInSet(brand, brandSet, regexList) {
+    if (!brand) return false;
+    const bNorm = brand.toLowerCase().trim();
+    if (brandSet.has(bNorm)) return true;
+    return regexList.some(rx => rx.test(bNorm));
+  }
+
+  function isPriorityBrand(brand) {
+    if (!brand) return false;
+    const bNorm = brand.toLowerCase().trim();
+    if (PRIORITY_HOME_BRANDS.includes(bNorm)) return true;
+    return PRIORITY_HOME_REGEXES.some(rx => rx.test(bNorm));
+  }
+
+  function passesSmartCap(product, minDiscount) {
+    const name = (product.name || '').toLowerCase();
+    const brand = (product.brand || '').toLowerCase().trim();
+    const cats = (product.rawCategories || []).join(' ').toLowerCase();
+    const l1 = (product.l1Slug || '').toLowerCase();
+    const l2 = (product.l2Slug || '').toLowerCase();
+    const l3 = (product.l3Slug || '').toLowerCase();
+    const searchText = `${name} ${brand} ${cats} ${l1} ${l2} ${l3}`;
+
+    const disc = Number(product.discountPct || 0);
+    const price = Number(product.effectivePrice || 0);
+
+    // Rule A — 90% OFF (or price <= 15) Cap
+    let isRuleA = false;
+    if (brand) {
+      isRuleA = matchesBrandInSet(brand, RULE_A_BRANDS, RULE_A_BRAND_REGEXES);
+    }
+    if (!isRuleA) {
+      isRuleA = RULE_A_BRAND_REGEXES.some(rx => rx.test(name));
+    }
+    if (!isRuleA) {
+      isRuleA = RULE_A_REGEXES.some(rx => rx.test(searchText));
+    }
+    if (isRuleA) {
+      if (!(disc >= 90 || price <= 15)) return false;
+      return disc >= minDiscount || price <= 15;
+    }
+
+    // Rule B — 85% OFF (or price <= 15) Cap
+    let isRuleB = false;
+    if (brand) {
+      isRuleB = matchesBrandInSet(brand, RULE_B_BRANDS, RULE_B_BRAND_REGEXES);
+    }
+    if (!isRuleB) {
+      isRuleB = RULE_B_BRAND_REGEXES.some(rx => rx.test(name));
+    }
+    if (!isRuleB && !isPriorityBrand(brand)) {
+      isRuleB = RULE_B_REGEXES.some(rx => rx.test(searchText));
+    }
+    if (isRuleB) {
+      if (!(disc >= 85 || price <= 15)) return false;
+      return disc >= minDiscount || price <= 15;
+    }
+
+    // Rule C — 80% OFF Cap for Olive Oil
+    let isRuleC = false;
+    for (const rx of RULE_C_REGEXES) {
+      if (rx.test(searchText)) {
+        isRuleC = true;
+        break;
+      }
+    }
+    if (isRuleC) {
+      if (disc < 80) return false;
+      return disc >= minDiscount;
+    }
+
+    // Default Rule
+    return disc >= minDiscount || price <= 15;
+  }
+
+  // --- Category Definitions ---
   const CATEGORIES = [
     { id: 'all', name: '🔥 All Deals', keywords: [] },
-    { id: 'staples', name: '🌾 Atta, Rice & Oil', keywords: ['atta', 'rice', 'dal', 'oil', 'ghee', 'flour', 'pulse', 'grain', 'salt', 'sugar'] },
-    { id: 'snacks', name: '🥨 Snacks & Dry Fruits', keywords: ['dry fruit', 'almond', 'cashew', 'snack', 'biscuit', 'chocolate', 'tea', 'coffee', 'dairy', 'milk', 'butter', 'dates'] },
-    { id: 'kitchen', name: '🧼 Kitchen & Home', keywords: ['cookware', 'bottle', 'container', 'pan', 'cleaning', 'utensil', 'chopper', 'dish', 'tiffin', 'box'] },
-    { id: 'personal', name: '🧴 Personal Care', keywords: ['soap', 'shampoo', 'facewash', 'toothpaste', 'cream', 'lotion', 'bodywash', 'skin', 'hair', 'deodorant'] },
-    { id: 'electronics', name: '🎧 Electronics', keywords: ['headphone', 'watch', 'gadget', 'cable', 'charger', 'speaker', 'earbuds', 'trimmer'] },
-    { id: 'pooja', name: '🎁 Pooja & Festive', keywords: ['pooja', 'rakhi', 'festival', 'agarbatti', 'diya', 'camphor', 'dhoop'] }
+    {
+      id: 'staples',
+      name: '🌾 Atta, Rice & Oil',
+      l1Slugs: ['cooking-essentials'],
+      keywords: [
+        'atta', 'flour', 'sooji', 'rice', 'oil', 'ghee', 'dal', 'dhal', 'pulse',
+        'pulses', 'masala', 'spice', 'spices', 'sugar', 'jaggery', 'salt', 'besan',
+        'poha', 'wheat', 'grain', 'grains', 'staples', 'refined oil', 'rajma',
+        'chana', 'moong', 'toor', 'urad', 'rava', 'maida', 'mustard oil', 'sunflower oil'
+      ]
+    },
+    {
+      id: 'snacks',
+      name: '🥨 Snacks & Dry Fruits',
+      l1Slugs: ['biscuits-drinks-packaged-foods', 'fresh-l1'],
+      l2Slugs: ['dry-fruits-nuts'],
+      keywords: [
+        'snack', 'snacks', 'dry fruit', 'dry fruits', 'nut', 'nuts', 'date', 'dates',
+        'biscuit', 'biscuits', 'cookie', 'cookies', 'beverage', 'beverages', 'tea',
+        'coffee', 'juice', 'dairy', 'bakery', 'milk', 'butter', 'cheese', 'chocolate',
+        'chocolates', 'sweet', 'sweets', 'almond', 'almonds', 'cashew', 'cashews',
+        'chia', 'seed', 'seeds', 'pista', 'raisin', 'raisins', 'namkeen', 'noodle',
+        'noodles', 'pasta', 'khakhra', 'syrup', 'drink', 'drinks', 'kaju', 'badam',
+        'kishmish', 'makhana', 'peanut', 'peanuts', 'chips'
+      ]
+    },
+    {
+      id: 'kitchen',
+      name: '🧼 Kitchen & Home',
+      l1Slugs: ['home', 'kitchenware-l1', 'tableware-l1', 'disposables'],
+      keywords: [
+        'home care', 'kitchen', 'cleaning', 'cleaner', 'toilet cleaner', 'detergent', 'disposable', 'plastic',
+        'chopper', 'bottle', 'scissor', 'board', 'mop', 'container', 'cookware',
+        'utensil', 'utensils', 'plate', 'plates', 'flask', 'knife', 'cutlery',
+        'storage', 'broom', 'scrubber', 'dishwash', 'floor cleaner', 'tissue',
+        'tissues', 'foil', 'glassware', 'lunch box', 'bucket', 'hanger', 'tiffin',
+        'pan', 'kadai', 'pressure cooker', 'harpic', 'lizol'
+      ]
+    },
+    {
+      id: 'personal',
+      name: '🧴 Personal Care',
+      l1Slugs: ['personal-care', 'beauty', 'mom-baby-care'],
+      keywords: [
+        'personal care', 'hair care', 'skin care', 'oral care', 'baby care',
+        'bath', 'hand wash', 'handwash', 'soap', 'shampoo', 'face wash', 'facewash',
+        'lotion', 'cream', 'toothpaste', 'toothbrush', 'deo', 'perfume', 'sanitary',
+        'diaper', 'diapers', 'shaving', 'conditioner', 'sunscreen', 'body wash',
+        'bodywash', 'serum', 'cleanse', 'dettol', 'savlon', 'lifebuoy', 'nivea', 'colgate'
+      ]
+    },
+    {
+      id: 'electronics',
+      name: '🎧 Electronics',
+      l1Slugs: ['electronics', 'gadgets'],
+      keywords: [
+        'mobile', 'audio', 'smart watch', 'appliance', 'appliances', 'electronic',
+        'electronics', 'headphone', 'headphones', 'earphone', 'earphones', 'tws',
+        'speaker', 'speakers', 'cable', 'charger', 'trimmer', 'kettle', 'iron',
+        'watch', 'power bank', 'gadget', 'bluetooth', 'adapter'
+      ]
+    },
+    {
+      id: 'pooja',
+      name: '🎁 Pooja & Festive',
+      l1Slugs: ['school-office-stationery'],
+      keywords: [
+        'rakhi', 'pooja', 'puja', 'toran', 'shubh labh', 'agarbatti', 'dhoop',
+        'diya', 'camphor', 'havan', 'festival', 'festive', 'stationery', 'notebook',
+        'luggage', 'backpack', 'toy', 'candles', 'matchbox'
+      ]
+    }
   ];
+
+  // Compile regexes for each category
+  CATEGORIES.forEach(cat => {
+    cat.regexes = (cat.keywords || []).map(kw => new RegExp('\\b' + kw.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&') + '\\b', 'i'));
+  });
 
   // --- State ---
   let state = {
     pincode: DEFAULT_PINCODE,
     city: 'Bengaluru',
     stateName: 'Karnataka',
-    minDiscount: 70,
+    minDiscount: 60,
     selectedCategory: 'all',
     searchQuery: '',
+    smartFilter: true,
     products: [],
     loading: false,
+    loadingMore: false,
+    currentPage: 3,
+    currentDepartment: 'groceries',
     deliveryInfo: null
   };
 
-  // --- Auto-Detect PIN code from JioMart DOM / Storage ---
+  function escapeHtml(str) {
+    if (str == null) return '';
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  // --- Auto-Detect PIN code from JioMart DOM / Storage / Cookie ---
   function detectInitialPincode() {
     try {
       const stored = localStorage.getItem('__jm_deals_pin') ||
@@ -73,6 +290,19 @@
                      localStorage.getItem('delivery_pincode');
       if (stored && /^\d{6}$/.test(stored.trim())) {
         return stored.trim();
+      }
+
+      // Check app_location_details cookie
+      const appLocCookie = document.cookie.split('; ').find(row => row.startsWith('app_location_details='));
+      if (appLocCookie) {
+        try {
+          const val = decodeURIComponent(appLocCookie.split('=')[1]);
+          const parsed = JSON.parse(val);
+          const pin = String(parsed.pincode || parsed.pin || '').trim();
+          if (/^\d{6}$/.test(pin)) {
+            return pin;
+          }
+        } catch (err) {}
       }
 
       // Check cookies
@@ -103,7 +333,7 @@
       position: fixed;
       top: 0;
       right: 0;
-      width: 450px;
+      width: 460px;
       max-width: 100vw;
       height: 100vh;
       background: #0f172a;
@@ -211,32 +441,40 @@
       background: #1d4ed8;
     }
     .jm-controls {
-      padding: 14px 20px 8px;
+      padding: 12px 20px 8px;
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 10px;
       border-bottom: 1px solid #1e293b;
+    }
+    .jm-filter-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
     }
     .jm-discount-chips {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
       overflow-x: auto;
       padding-bottom: 2px;
+      scrollbar-width: none;
     }
     .jm-chip-label {
-      font-size: 12px;
+      font-size: 11px;
       font-weight: 600;
       color: #94a3b8;
-      margin-right: 4px;
+      margin-right: 2px;
+      white-space: nowrap;
     }
     .jm-chip {
-      padding: 5px 12px;
+      padding: 4px 10px;
       background: #1e293b;
       border: 1px solid #334155;
-      border-radius: 20px;
+      border-radius: 16px;
       color: #cbd5e1;
-      font-size: 12px;
+      font-size: 11px;
       font-weight: 600;
       cursor: pointer;
       white-space: nowrap;
@@ -247,6 +485,23 @@
       border-color: #10b981;
       color: #022c22;
       font-weight: 700;
+    }
+    .jm-smart-btn {
+      padding: 4px 10px;
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 16px;
+      color: #94a3b8;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all 0.15s;
+    }
+    .jm-smart-btn.active {
+      background: rgba(16, 185, 129, 0.2);
+      border-color: #10b981;
+      color: #10b981;
     }
     .jm-category-chips {
       display: flex;
@@ -390,6 +645,27 @@
     @keyframes jm-spin {
       to { transform: rotate(360deg); }
     }
+    .jm-load-more-btn {
+      width: 100%;
+      padding: 12px;
+      margin-top: 6px;
+      background: #1e293b;
+      border: 1px solid #3b82f6;
+      color: #38bdf8;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background 0.15s;
+    }
+    .jm-load-more-btn:hover {
+      background: #2563eb;
+      color: #ffffff;
+    }
     .jm-footer {
       padding: 12px 20px;
       background: #1e293b;
@@ -407,7 +683,7 @@
   `;
   document.head.appendChild(styleEl);
 
-  // --- Create Drawer Container ---
+  // --- Create Persistent Drawer Container ---
   const drawer = document.createElement('div');
   drawer.id = 'jm-deals-drawer';
   document.body.appendChild(drawer);
@@ -475,30 +751,42 @@
     }
   }
 
-  async function fetchDeals() {
-    state.loading = true;
-    render();
+  async function fetchDeals(startPage = 1, endPage = 3, append = false) {
+    if (append) {
+      state.loadingMore = true;
+    } else {
+      state.loading = true;
+      state.currentPage = endPage;
+    }
+    renderList();
 
     try {
-      const loc = await resolveLogistics(state.pincode);
-      state.city = loc.city;
-      state.stateName = loc.state;
+      if (!state.deliveryInfo) {
+        const loc = await resolveLogistics(state.pincode);
+        state.city = loc.city;
+        state.stateName = loc.state;
+        state.deliveryInfo = await fetchDeliveryPromise(loc);
+        state.locCoords = loc;
+      }
 
-      const delivery = await fetchDeliveryPromise(loc);
-      state.deliveryInfo = delivery;
+      const loc = state.locCoords || { latitude: 13.036, longitude: 77.6226, city: state.city, state: state.stateName, pincode: state.pincode };
+      const delivery = state.deliveryInfo;
 
-      const storeFilter = delivery.storeIds.slice(0, 10).join('||');
-      const fParts = ['department:groceries'];
-      if (storeFilter) {
+      const storeFilter = (delivery.storeIds || []).slice(0, 10).join('||');
+      const dept = state.selectedCategory === 'electronics' ? 'electronics' : 'groceries';
+      state.currentDepartment = dept;
+
+      const fParts = [`department:${dept}`];
+      if (storeFilter && dept === 'groceries') {
         fParts.push('journey:quickcommerce');
         fParts.push(`store_ids:${storeFilter}`);
       }
 
-      const allFetched = [];
-      // Fetch 3 pages (150 items) for rich selection
-      for (let p = 1; p <= 3; p++) {
+      const newFetched = [];
+      for (let p = startPage; p <= endPage; p++) {
         const params = new URLSearchParams({
           f: fParts.join(':::'),
+          page_id: '*',
           page_size: '50',
           sort_on: 'discount_dsc',
           page_no: String(p),
@@ -513,7 +801,7 @@
             'x-geolocation': JSON.stringify({
               latitude: String(loc.latitude),
               longitude: String(loc.longitude),
-              polygon_ids: delivery.polygonIds
+              polygon_ids: delivery.polygonIds || []
             }),
             'x-location-detail': JSON.stringify({
               country: 'INDIA', country_iso_code: 'IN',
@@ -537,13 +825,27 @@
           const instockSizes = it.instock_variants?.sizes;
           const inStock = sellable && Array.isArray(instockSizes) && instockSizes.length > 0;
 
+          // Default stock filter: skip out of stock items
+          if (!inStock) continue;
+
           const image = it.medias?.[0]?.url || 'https://www.jiomart.com/assets/version1717658742/smartweb/images/jiomart-default-product.svg';
           const brand = (typeof it.brand === 'object' ? it.brand?.name : it.brand_name) || 'JioMart';
           const name = it.name || 'Product';
           const slug = it.slug || '';
           const productUrl = slug ? `https://www.jiomart.com/product/${slug}` : '#';
 
-          allFetched.push({
+          // Hierarchy slugs
+          const hierarchy = it.hierarchy || {};
+          const l1Slug = hierarchy.l1_category?.slug || '';
+          const l2Slug = hierarchy.l2_category?.slug || '';
+          const l3Slug = hierarchy.l3_category?.slug || '';
+
+          // Quantity
+          const qtyVal = it['net-quantity-value'] || it.net_quantity || '';
+          const qtyUnit = it['net-quantity-unit'] || '';
+          const quantity = qtyVal ? `${qtyVal} ${qtyUnit}`.trim() : '';
+
+          newFetched.push({
             uid: it.uid,
             name,
             brand,
@@ -552,8 +854,12 @@
             discountPct,
             savings,
             inStock,
+            quantity,
             image,
             url: productUrl,
+            l1Slug,
+            l2Slug,
+            l3Slug,
             rawCategories: (it.categories || []).map(c => c.name || '')
           });
         }
@@ -561,12 +867,18 @@
         if (!data?.page?.has_next) break;
       }
 
-      state.products = allFetched;
+      if (append) {
+        state.products = state.products.concat(newFetched);
+        state.currentPage = endPage;
+      } else {
+        state.products = newFetched;
+      }
     } catch (err) {
       console.error('[JioMart Deals] Fetch error:', err);
     } finally {
       state.loading = false;
-      render();
+      state.loadingMore = false;
+      renderList();
     }
   }
 
@@ -574,13 +886,28 @@
   function getFilteredProducts() {
     let list = state.products.filter(p => p.discountPct >= state.minDiscount);
 
+    // Apply Smart Brand & Keyword Discount Cap Engine when enabled
+    if (state.smartFilter) {
+      list = list.filter(p => passesSmartCap(p, state.minDiscount));
+    }
+
     // Filter by Category
     if (state.selectedCategory !== 'all') {
       const catObj = CATEGORIES.find(c => c.id === state.selectedCategory);
-      if (catObj && catObj.keywords.length) {
+      if (catObj) {
         list = list.filter(p => {
-          const text = `${p.name} ${p.brand} ${p.rawCategories.join(' ')}`.toLowerCase();
-          return catObj.keywords.some(kw => text.includes(kw));
+          if (catObj.id === 'kitchen' && (p.brand?.toLowerCase().includes('pan aroma') || p.l2Slug === 'pooja-needs' || p.l3Slug === 'seasonal-decorations')) {
+            return false;
+          }
+          // Check hierarchy slugs first
+          if (catObj.l1Slugs && catObj.l1Slugs.includes(p.l1Slug)) return true;
+          if (catObj.l2Slugs && catObj.l2Slugs.includes(p.l2Slug)) return true;
+          // Fallback to word-boundary regex
+          if (catObj.regexes && catObj.regexes.length > 0) {
+            const text = `${p.name} ${p.brand} ${p.rawCategories.join(' ')} ${p.l1Slug} ${p.l2Slug}`.toLowerCase();
+            return catObj.regexes.some(rx => rx.test(text));
+          }
+          return false;
         });
       }
     }
@@ -595,18 +922,16 @@
     return list.sort((a, b) => b.discountPct - a.discountPct);
   }
 
-  // --- Render UI ---
-  function render() {
-    const filtered = getFilteredProducts();
-
+  // --- Initial Static Shell Render ---
+  function renderShell() {
     drawer.innerHTML = `
       <!-- Header -->
       <div class="jm-header">
         <div class="jm-title-wrap">
           <span class="jm-logo">⚡</span>
           <div>
-            <div class="jm-title">JioMart 70%+ Deals</div>
-            <div class="jm-subtitle">${state.products.length} live deals fetched</div>
+            <div class="jm-title">JioMart Deals Hunter</div>
+            <div class="jm-subtitle" id="jm-deal-count">Loading deals...</div>
           </div>
         </div>
         <button class="jm-close-btn" id="jm-close-btn" title="Close (Esc)">✕</button>
@@ -616,22 +941,29 @@
       <div class="jm-location-bar">
         <div class="jm-location-info">
           <span>📍</span>
-          <span>${state.city} (${state.pincode})</span>
+          <span id="jm-loc-label">${escapeHtml(state.city)} (${escapeHtml(state.pincode)})</span>
         </div>
         <div class="jm-pin-input-wrap">
-          <input type="text" id="jm-pin-input" class="jm-pin-input" value="${state.pincode}" maxlength="6" placeholder="PIN" />
+          <input type="text" id="jm-pin-input" class="jm-pin-input" value="${escapeHtml(state.pincode)}" maxlength="6" placeholder="PIN" />
           <button id="jm-pin-save" class="jm-pin-btn">Update</button>
         </div>
       </div>
 
-      <!-- Controls -->
+      <!-- Controls Bar -->
       <div class="jm-controls">
-        <!-- Min Discount Selector -->
-        <div class="jm-discount-chips">
-          <span class="jm-chip-label">Min Off:</span>
-          ${[70, 75, 80, 85].map(d => `
-            <button class="jm-chip ${state.minDiscount === d ? 'active' : ''}" data-disc="${d}">${d}%+</button>
-          `).join('')}
+        <div class="jm-filter-row">
+          <!-- Discount Threshold Chips -->
+          <div class="jm-discount-chips">
+            <span class="jm-chip-label">Min Off:</span>
+            ${[50, 60, 70, 75, 80, 85].map(d => `
+              <button class="jm-chip ${state.minDiscount === d ? 'active' : ''}" data-disc="${d}">${d}%</button>
+            `).join('')}
+          </div>
+
+          <!-- Smart Filter Toggle Button -->
+          <button class="jm-smart-btn ${state.smartFilter ? 'active' : ''}" id="jm-smart-btn" title="Filter inflated festive, novelty & generic home items">
+            ${state.smartFilter ? '🛡️ Smart Filter (Hide Inflated)' : '🛡️ Smart Filter (OFF)'}
+          </button>
         </div>
 
         <!-- Category Selector -->
@@ -641,87 +973,171 @@
           `).join('')}
         </div>
 
-        <!-- Search Box -->
-        <input type="text" id="jm-search-input" class="jm-search-box" placeholder="🔍 Search deal title or brand..." value="${state.searchQuery}" />
+        <!-- Search Box (Persistent DOM, never destroyed) -->
+        <input type="text" id="jm-search-input" class="jm-search-box" placeholder="🔍 Search deal title or brand..." value="${escapeHtml(state.searchQuery)}" />
       </div>
 
-      <!-- Products Feed -->
-      <div class="jm-products-list">
-        ${state.loading ? `
-          <div class="jm-spinner"></div>
-          <div style="text-align:center; color:#94a3b8; font-size:13px;">Scanning JioMart deals for PIN ${state.pincode}...</div>
-        ` : filtered.length === 0 ? `
-          <div class="jm-empty-state">
-            <div class="jm-empty-icon">🔍</div>
-            <div style="font-weight:600; color:#f8fafc; margin-bottom:4px;">No matching deals found</div>
-            <div style="font-size:12px;">Try selecting "🔥 All Deals" or lowering the discount threshold to 70%+.</div>
-          </div>
-        ` : filtered.map(p => `
-          <a class="jm-product-card" href="${p.url}" target="_blank" rel="noopener noreferrer">
-            <img class="jm-product-img" src="${p.image}" alt="${p.name}" loading="lazy" />
-            <div class="jm-product-details">
-              <span class="jm-product-brand">${p.brand}</span>
-              <div class="jm-product-name" title="${p.name}">${p.name}</div>
-              <div class="jm-price-row">
-                <span class="jm-price-eff">₹${p.effectivePrice}</span>
-                <span class="jm-price-mrp">₹${p.markedPrice}</span>
-                <span class="jm-badge-disc">${p.discountPct}% OFF</span>
-              </div>
-            </div>
-          </a>
-        `).join('')}
-      </div>
+      <!-- Products Feed Container -->
+      <div class="jm-products-list" id="jm-products-list"></div>
 
       <!-- Footer -->
       <div class="jm-footer">
-        <span>Showing ${filtered.length} deals</span>
+        <span id="jm-footer-count">Showing 0 deals</span>
         <button id="jm-refresh-btn" style="background:transparent; border:none; color:#38bdf8; font-size:12px; cursor:pointer; font-weight:600;">🔄 Refresh Deals</button>
       </div>
     `;
 
-    // --- Attach Listeners ---
+    // --- Attach Shell Event Listeners ---
     document.getElementById('jm-close-btn').onclick = () => {
       drawer.style.display = 'none';
     };
 
-    document.getElementById('jm-pin-save').onclick = () => {
+    function savePin() {
       const input = document.getElementById('jm-pin-input').value.trim();
       if (/^\d{6}$/.test(input)) {
         state.pincode = input;
         localStorage.setItem('__jm_deals_pin', input);
-        fetchDeals();
+        state.deliveryInfo = null;
+        fetchDeals(1, 3);
       } else {
-        alert('Please enter a valid 6-digit PIN code.');
+        alert('Please enter a valid 6-digit Indian PIN code.');
       }
+    }
+
+    document.getElementById('jm-pin-save').onclick = savePin;
+    document.getElementById('jm-pin-input').onkeydown = (e) => {
+      if (e.key === 'Enter') savePin();
     };
 
+    // Discount Chips
     document.querySelectorAll('.jm-chip').forEach(btn => {
       btn.onclick = () => {
+        document.querySelectorAll('.jm-chip').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
         state.minDiscount = parseInt(btn.getAttribute('data-disc'), 10);
-        render();
+        renderList();
       };
     });
 
+    // Smart Filter Toggle
+    const smartBtn = document.getElementById('jm-smart-btn');
+    smartBtn.onclick = () => {
+      state.smartFilter = !state.smartFilter;
+      smartBtn.classList.toggle('active', state.smartFilter);
+      smartBtn.innerText = state.smartFilter ? '🛡️ Smart Filter (Hide Inflated)' : '🛡️ Smart Filter (OFF)';
+      renderList();
+    };
+
+    // Category Buttons
     document.querySelectorAll('.jm-cat-btn').forEach(btn => {
       btn.onclick = () => {
+        document.querySelectorAll('.jm-cat-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
         state.selectedCategory = btn.getAttribute('data-cat');
-        render();
+        // If electronics is selected and wasn't fetched yet, trigger fresh fetch
+        if (state.selectedCategory === 'electronics' && state.currentDepartment !== 'electronics') {
+          fetchDeals(1, 3);
+        } else if (state.selectedCategory !== 'electronics' && state.currentDepartment === 'electronics') {
+          fetchDeals(1, 3);
+        } else {
+          renderList();
+        }
       };
     });
 
+    // Real-Time Search Input (Non-destructive, keeps focus)
     const searchInput = document.getElementById('jm-search-input');
     searchInput.oninput = (e) => {
       state.searchQuery = e.target.value;
-      render();
-      // Keep focus in input
-      const newInp = document.getElementById('jm-search-input');
-      newInp.focus();
-      newInp.selectionStart = newInp.selectionEnd = newInp.value.length;
+      renderList();
     };
 
+    // Refresh Button
     document.getElementById('jm-refresh-btn').onclick = () => {
-      fetchDeals();
+      fetchDeals(1, 3);
     };
+  }
+
+  // --- Dynamic Products List Render ---
+  function renderList() {
+    const listEl = document.getElementById('jm-products-list');
+    if (!listEl) return;
+
+    // Update location label
+    const locLabel = document.getElementById('jm-loc-label');
+    if (locLabel) locLabel.innerText = `${state.city} (${state.pincode})`;
+
+    if (state.loading) {
+      listEl.innerHTML = `
+        <div class="jm-spinner"></div>
+        <div style="text-align:center; color:#94a3b8; font-size:13px;">Scanning JioMart deals for PIN ${escapeHtml(state.pincode)}...</div>
+      `;
+      return;
+    }
+
+    const filtered = getFilteredProducts();
+
+    // Update counts
+    const countEl = document.getElementById('jm-deal-count');
+    if (countEl) countEl.innerText = `${state.products.length} catalog items scanned`;
+
+    const footerCountEl = document.getElementById('jm-footer-count');
+    if (footerCountEl) footerCountEl.innerText = `Showing ${filtered.length} deals`;
+
+    if (filtered.length === 0) {
+      listEl.innerHTML = `
+        <div class="jm-empty-state">
+          <div class="jm-empty-icon">🔍</div>
+          <div style="font-weight:600; color:#f8fafc; margin-bottom:4px;">No matching deals found</div>
+          <div style="font-size:12px;">Try selecting "🔥 All Deals", turning off "🛡️ Smart Filter", or lowering the discount threshold.</div>
+        </div>
+      `;
+      return;
+    }
+
+    const cardsHtml = filtered.map(p => {
+      const rawName = (p.name || 'Product').trim();
+      const rawBrand = (p.brand || '').trim();
+      let brandLine = '';
+      if (rawBrand && rawBrand.toLowerCase() !== 'jiomart' && !rawName.toLowerCase().startsWith(rawBrand.toLowerCase())) {
+        brandLine = `<span class="jm-product-brand">${escapeHtml(rawBrand)}</span>`;
+      }
+      const qtyLine = p.quantity ? `<span class="jm-product-qty">📦 ${escapeHtml(p.quantity)}</span>` : '';
+
+      return `
+        <a class="jm-product-card" href="${escapeHtml(p.url)}" target="_blank" rel="noopener noreferrer">
+          <img class="jm-product-img" src="${escapeHtml(p.image)}" alt="${escapeHtml(p.name)}" loading="lazy" />
+          <div class="jm-product-details">
+            ${brandLine}
+            <div class="jm-product-name" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</div>
+            ${qtyLine}
+            <div class="jm-price-row">
+              <span class="jm-price-eff">₹${p.effectivePrice.toLocaleString('en-IN')}</span>
+              <span class="jm-price-mrp">₹${p.markedPrice.toLocaleString('en-IN')}</span>
+              <span class="jm-badge-disc">${p.discountPct}% OFF</span>
+            </div>
+          </div>
+        </a>
+      `;
+    }).join('');
+
+    const loadMoreHtml = `
+      <button id="jm-load-more-btn" class="jm-load-more-btn">
+        ${state.loadingMore ? '⏳ Loading next 5 pages...' : '⏩ Load Next 5 Pages'}
+      </button>
+    `;
+
+    listEl.innerHTML = cardsHtml + loadMoreHtml;
+
+    // Attach Load More button
+    const loadMoreBtn = document.getElementById('jm-load-more-btn');
+    if (loadMoreBtn && !state.loadingMore) {
+      loadMoreBtn.onclick = () => {
+        const nextStart = state.currentPage + 1;
+        const nextEnd = state.currentPage + 5;
+        fetchDeals(nextStart, nextEnd, true);
+      };
+    }
   }
 
   // Keyboard shortcut: Esc to close
@@ -731,6 +1147,7 @@
     }
   });
 
-  // Initial Fetch
-  fetchDeals();
+  // Render initial static shell and fetch page 1..3
+  renderShell();
+  fetchDeals(1, 3);
 })();

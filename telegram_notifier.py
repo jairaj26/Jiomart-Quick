@@ -147,8 +147,8 @@ def format_deal_messages(
     total_savings = 0.0
 
     for idx, p in enumerate(products, 1):
-        name = escape_html(p.get("name", "Product"))
-        brand = escape_html(p.get("brand", ""))
+        raw_name = (p.get("name") or "Product").strip()
+        raw_brand = (p.get("brand") or "").strip()
         price = p.get("effective_price") if p.get("effective_price") is not None else p.get("price", 0.0)
         mrp = p.get("mrp", 0.0)
         discount = p.get("discount_pct", 0.0)
@@ -167,13 +167,16 @@ def format_deal_messages(
             badges.append("⚠️ <b>Out of Stock</b>")
 
         badge_str = f" ({' | '.join(badges)})" if badges else ""
-        brand_prefix = f"<b>{brand}</b> - " if brand and brand.lower() != "jiomart" else ""
+        if raw_brand and raw_brand.lower() != "jiomart" and not raw_name.lower().startswith(raw_brand.lower()):
+            title_text = f"<b>{escape_html(raw_brand)}</b> - {escape_html(raw_name)}"
+        else:
+            title_text = f"<b>{escape_html(raw_name)}</b>"
 
         # Hyperlink item name directly
         if url:
-            title_line = f"<b>{idx}.</b> <a href=\"{url}\">{brand_prefix}{name}</a>{badge_str}"
+            title_line = f"<b>{idx}.</b> <a href=\"{url}\">{title_text}</a>{badge_str}"
         else:
-            title_line = f"<b>{idx}.</b> {brand_prefix}{name}{badge_str}"
+            title_line = f"<b>{idx}.</b> {title_text}{badge_str}"
 
         price_line = (
             f"   💰 <b>₹{price:,.2f}</b> <s>₹{mrp:,.2f}</s> "
@@ -255,12 +258,13 @@ def broadcast_deals(
     raw_products = result.get("products", [])
     print(f"{Colors.GREEN}✓ Fetched {len(raw_products)} raw items matching criteria (≥{min_discount}% discount).{Colors.RESET}")
 
-    # Pass through deal analyzer to suppress static unbranded pooja/home deals
+    # Pass through smart deal analyzer to filter by discount caps and diff status
     pin_for_diff = fetcher.location_info.get("pincode") or target_pin or "560045"
-    main_deals, home_pool, pooja_pool, stale = analyze_and_update_deals(
+    main_deals, stale = analyze_and_update_deals(
         raw_products,
         pincode=pin_for_diff,
-        commit_alerts=False
+        commit_alerts=False,
+        user_min_discount=min_discount
     )
     products = main_deals[:limit]
     print(f"{Colors.GREEN}✓ Filtered to {len(products)} active deals (suppressed static category clutter).{Colors.RESET}")

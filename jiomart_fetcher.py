@@ -515,9 +515,18 @@ class JioMartProductFetcher:
             qty_unit = it.get("net-quantity-unit") or ""
             quantity_str = f"{qty_val} {qty_unit}".strip() if qty_val else ""
 
-            # Ratings (handles dict or numeric float/int)
+            # Ratings (handles dict or numeric float/int or str)
             raw_rating = it.get("rating")
-            rating = raw_rating.get("average") if isinstance(raw_rating, dict) else raw_rating
+            rating = None
+            if isinstance(raw_rating, dict):
+                rating = raw_rating.get("average")
+            elif isinstance(raw_rating, (int, float)):
+                rating = float(raw_rating)
+            elif isinstance(raw_rating, str) and raw_rating.strip():
+                try:
+                    rating = float(raw_rating.strip())
+                except ValueError:
+                    rating = None
 
             # Extract category hierarchy metadata
             hierarchy = it.get("hierarchy") or {}
@@ -526,6 +535,11 @@ class JioMartProductFetcher:
             l1_cat = hierarchy.get("l1_category", {}).get("slug", "") if isinstance(hierarchy.get("l1_category"), dict) else ""
             l2_cat = hierarchy.get("l2_category", {}).get("slug", "") if isinstance(hierarchy.get("l2_category"), dict) else ""
             l3_cat = hierarchy.get("l3_category", {}).get("slug", "") if isinstance(hierarchy.get("l3_category"), dict) else ""
+
+            dept_obj = hierarchy.get("department") or {}
+            dept_slug = dept_obj.get("slug", "") if isinstance(dept_obj, dict) else ""
+            if not dept_slug:
+                dept_slug = str(it.get("department") or "").strip().lower()
 
             # Collect all human-readable names from hierarchy, attributes, and categories
             categories: List[str] = []
@@ -577,6 +591,7 @@ class JioMartProductFetcher:
                 "l1_slug": l1_cat,
                 "l2_slug": l2_cat,
                 "l3_slug": l3_cat,
+                "department": dept_slug,
                 "url": product_url
             }
         except Exception:

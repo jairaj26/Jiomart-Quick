@@ -1,6 +1,6 @@
 # ⚡ JioMart Fast Ad-Free Deals & Interactive Telegram Bot
 
-A high-performance, ad-free JioMart deal engine and interactive Telegram Bot. It queries JioMart's internal Vertex APIs directly, automatically resolves Quick Commerce delivery routing in real-time, supports **dynamic per-user location onboarding**, **clean compact deal formatting**, **live search**, and a **smart deal-diffing engine**.
+A high-performance, ad-free JioMart deal engine and interactive Telegram Bot. It queries JioMart's internal Vertex APIs directly, automatically resolves Quick Commerce delivery routing in real-time, supports **dynamic per-user location onboarding**, **clean compact deal formatting**, **live search**, and a **Smart Brand & Keyword Discount Cap Engine**.
 
 ---
 
@@ -10,28 +10,37 @@ A high-performance, ad-free JioMart deal engine and interactive Telegram Bot. It
    - Any user can start the bot (`/start`) and enter their 6-digit PIN code (e.g. `560045` or `/pincode 560045`).
    - All deals are personalized to their local store delivery routing.
 
-2. **🧼 Clean, Compact Deal Formatting**:
-   - Clean, uncluttered layout with direct **"Click here"** links.
-   - Shows **only the `⏩ Next 15 Deals (/more)` button** below deals to keep messages tidy.
+2. **🧠 Smart Brand & Keyword Discount Cap Engine**:
+   - Replaces crude category hiding with intelligent discount thresholds:
+     - **Rule A (90% OFF or price &le; ₹15)**: Caps inflated festive, pooja, torans, Rakhis, LED string lights, toys, dolls, bedding, doormats, backpacks, and novelty gadget brands (*Pan Aroma, Shubhkart, Safari, Hammer, Nu Republic, itoys, etc.*).
+     - **Rule B (85% OFF or price &le; ₹15)**: Caps private-label & generic plasticware/home items (*Home One, Joyo, Polyset, Ratan, Jayco, Scrubz, etc.*), while allowing high-quality priority home brands (*Prestige, Milton, Pigeon, Hawkins, Cello, Scotch-Brite, Borosil, Philips, etc.*) at the normal discount threshold.
+     - **Rule C (80% OFF)**: Caps olive oil & pomace to prevent high-MRP inflated listings from cluttering deals.
+     - **Default Rule**: Requires `discount_pct >= user_min_discount` (default 60%).
+   - All categories flow seamlessly into main deals once they pass the smart caps!
 
-3. **📂 Instant Category Browsing (`/categories`)**:
+3. **🧼 Clean, Compact Deal Formatting**:
+   - Clean, uncluttered layout with direct **"Click here"** links.
+   - Deduplicated brand titles (no `Pantene - Pantene Pro-V` or `Leonardo - Leonardo Olive Oil`).
+   - Never splits product titles and price lines across messages.
+   - Shows **only the `⏩ Next 10 Pages (/more)` button** below deals to keep messages tidy.
+
+4. **📂 Instant Category Browsing (`/categories`)**:
    - Tap `/categories` to browse by dedicated categories:
      - 🌾 **Atta, Rice, Dal & Oil** *(Cooking oils, flours, grains, dals, spices, sugar, salt)*
      - 🥨 **Dry Fruits, Snacks & Dairy** *(Almonds, cashews, dates, biscuits, chocolates, tea/coffee)*
-     - 🧼 **Kitchen, Cookware & Cleaning** *(Choppers, bottles, cookware, utensils, cleaners)*
+     - 🧼 **Kitchen, Cookware & Cleaning** *(Choppers, cookware, utensils, cleaners, storage)*
      - 🧴 **Personal Care, Bath & Beauty** *(Soaps, shampoos, face wash, oral care, skincare)*
      - 🎧 **Electronics & Gadgets** *(Headphones, watches, small appliances, cables)*
-     - 🎁 **Pooja, Seasonal & General** *(Festive specials, Rakhis, pooja needs)*
+     - 🎁 **Pooja, Seasonal & General** *(Festive specials, Rakhis, pooja essentials)*
 
-4. **⏩ `/more` Pagination & Keyword Search**:
-   - Tap **"⏩ Next 15 Deals"** or type `/more` to browse pages 6–10, 11–15, etc.
+5. **⏩ 10-Page `/more` Pagination & Keyword Search**:
+   - Scans 10 full catalog pages (500 products) per batch.
+   - Tap **"⏩ Next 10 Pages"** or type `/more` to advance across pages 11–20, 21–30, etc.
    - Search any keyword in real-time: `/search ghee`, `/search almond`, `/search chopper`.
 
-5. **🧠 Smart Deal Diffing (Zero Stale Spam)**:
-   - Filters out permanent/fake 85% discount items.
-   - **Two-Tier Alert Cycle**:
-     - **12:02 AM IST (Daily Master Digest)**: Resets daily memory and broadcasts the full top categorized deals of the day.
-     - **Hourly Radar (XX:02 past every hour IST)**: Scans every hour for fresh price drops, new items, or clearance restocks (completely silent if no deals changed).
+6. **⏰ Two-Tier Scheduled Broadcasts**:
+   - **12:02 AM IST (Daily Master Digest)**: Resets daily memory and broadcasts the full top categorized deals of the day.
+   - **Hourly Radar (:02 past every hour IST)**: Runs 24 times daily to detect fresh price drops, restocks, or new deals (completely silent if no deals changed).
 
 ---
 
@@ -40,7 +49,7 @@ A high-performance, ad-free JioMart deal engine and interactive Telegram Bot. It
 | Command | Action |
 | :--- | :--- |
 | `/deals` | Top deals for your saved location (with `/more` button) |
-| `/more` | Browse next 15 deals (Pages 6–10, 11–15...) |
+| `/more` | Browse next 10 pages (Pages 11–20, 21–30...) |
 | `/categories` | Show interactive category buttons |
 | `/atta`, `/rice`, `/oil` | Filter for Atta, Rice, Dal & Oil deals |
 | `/snacks`, `/dryfruits` | Filter for Dry Fruits, Snacks & Dairy deals |
@@ -50,6 +59,10 @@ A high-performance, ad-free JioMart deal engine and interactive Telegram Bot. It
 | `/search <keyword>` | Search any product keyword (e.g. `/search almond`) |
 | `/pincode <pin>` | Change delivery location (e.g. `/pincode 560045`) |
 | `/mindiscount <pct>` | Filter by minimum discount (e.g. `/mindiscount 70`) |
+| `/block <keyword>` | Block a custom keyword (e.g. `/block clock`) |
+| `/unblock <keyword>` | Remove a keyword from your blocklist |
+| `/blocked` | View your active blocked keywords |
+| `/status` | View bot uptime, cron pings, next alert time & status |
 | `/settings` | View current location, discount filter, and alert status |
 | `/pause` / `/resume` | Mute or unmute scheduled alert notifications |
 
@@ -57,7 +70,15 @@ A high-performance, ad-free JioMart deal engine and interactive Telegram Bot. It
 
 ## ⚡ Browser Bookmarklet (One-Click Deals on JioMart)
 
-A lightweight browser bookmarklet that runs directly on [jiomart.com](https://www.jiomart.com) and displays top 70%+ deals in an interactive slide-over drawer with instant category and search filters.
+A lightweight browser bookmarklet that runs directly on [jiomart.com](https://www.jiomart.com) and displays deals in an interactive slide-over drawer with instant category and search filters.
+
+### Key Bookmarklet Features
+- **Smart Brand & Keyword Cap Engine**: Built-in 90% / 85% / 80% discount cap logic matching the bot.
+- **🛡️ Smart Filter Toggle**: One-click chip in controls to toggle raw vs. smart-filtered results.
+- **Discount Threshold Chips**: Configurable `[50%, 60%, 70%, 75%, 80%, 85%]` chips (default 60%).
+- **Non-Destructive Live Search**: Search input never loses focus or selection during keystrokes.
+- **⏩ Load Next 5 Pages**: Seamless in-drawer pagination beyond page 3.
+- **Auto-Location Detection**: Reads location from JioMart's `app_location_details` cookie, localStorage, or header DOM.
 
 ### Desktop Installation (Chrome / Edge / Firefox / Safari / Brave)
 1. Open [`index.html`](index.html) or visit the hosted landing page.
@@ -84,7 +105,7 @@ javascript:(function(){var d=document,s=d.createElement('script');s.src='https:/
 
 2. **Keep-Alive with cron-job.org**:
    - Create a free job on [cron-job.org](https://cron-job.org) that pings your Render URL (e.g. `https://your-app.onrender.com`) every **10 minutes**.
-   - This ensures **zero cold starts** and guarantees the 5 daily broadcast intervals run accurately 24/7.
+   - This ensures **zero cold starts** and guarantees the hourly radar broadcast intervals run accurately 24/7.
 
 ---
 

@@ -9,9 +9,16 @@ JioMart Smart Deal Diffing & Categorization Engine
    - 🧴 Personal Care, Bath & Beauty
    - 🎧 Electronics & Gadgets
    - 🎁 Pooja, Seasonal & General
-2. Manages Two-Tier Alert Cycles:
-   - Daily Master Digest (12:05 AM IST): Resets daily tracker and sends full top deals.
-   - Intra-Day Delta Alerts (6am, 12pm, 4pm, 8pm IST): Only alerts for fresh changes/price drops today.
+2. Smart Brand & Keyword Discount Cap Engine:
+   - Rule A: 90% OFF (or price <= ₹15) Cap for Festive, Pooja, Decor, String Lights,
+     Toys, Bedding, Bags & Inflated Gadget Brands.
+   - Rule B: 85% OFF (or price <= ₹15) Cap for JioMart Private-Label / Generic Home,
+     Plasticware & Deo Brands (exempts Priority Home Brands like Prestige, Milton, etc.).
+   - Rule C: 80% OFF Cap for Olive Oil / Pomace.
+   - Default Rule: User minimum discount (default 60%).
+3. Manages Two-Tier Alert Cycles:
+   - Daily Master Digest (12:02 AM IST): Resets daily tracker and sends full top deals.
+   - Intra-Day Radar Alerts (Hourly :02 IST): Only alerts for fresh changes/price drops.
 =============================================================================
 """
 
@@ -42,11 +49,16 @@ CATEGORY_MAP = {
 }
 
 CATEGORY_KEYWORD_BUCKETS = [
-    # 1. Pooja / Festive first so "Swastik Rakhi", "Shubh Labh", etc. never false match oil/kitchen
+    # 1. Pooja / Festive first so "Swastik Rakhi", "Shubh Labh", "Pan Aromas", etc. never false match oil/kitchen
     ("🎁 Pooja, Seasonal & General", [
         "rakhi", "pooja", "puja", "toran", "shubh labh", "agarbatti", "dhoop",
         "diya", "camphor", "havan", "festival", "festive", "stationery", "notebook",
-        "luggage", "backpack", "toy", "candles", "matchbox"
+        "luggage", "backpack", "toy", "candles", "matchbox", "pan aroma", "pan aromas",
+        "divine sutra", "shubhkart", "om bhakti", "mangaldeep", "incense", "kapoor",
+        "dani", "aarti", "chowki", "thali", "kumkum", "kum kum", "haldi", "roli",
+        "chawal", "kalash", "shringar", "laddu gopal", "assan", "aasan", "idol",
+        "murti", "statue", "rangoli", "bandhanwar", "mala", "decorative", "showpiece",
+        "wall hanging", "shagun", "string light", "fairy light", "rice light", "led light"
     ]),
     # 2. Atta, Rice, Dal & Oil
     ("🌾 Atta, Rice, Dal & Oil", [
@@ -67,12 +79,12 @@ CATEGORY_KEYWORD_BUCKETS = [
     ]),
     # 4. Kitchen, Cookware & Cleaning
     ("🧼 Kitchen, Cookware & Cleaning", [
-        "home care", "kitchen", "cleaning", "detergent", "disposable", "plastic",
-        "chopper", "bottle", "scissor", "board", "mop", "container", "cookware",
-        "utensil", "utensils", "plate", "plates", "flask", "knife", "cutlery",
-        "storage", "broom", "scrubber", "dishwash", "floor cleaner", "tissue",
-        "tissues", "foil", "glassware", "lunch box", "bucket", "hanger", "tiffin",
-        "pan", "kadai", "pressure cooker"
+        "home care", "kitchen", "cleaning", "cleaner", "toilet cleaner", "detergent",
+        "disposable", "plastic", "chopper", "bottle", "scissor", "board", "mop",
+        "container", "cookware", "utensil", "utensils", "plate", "plates", "flask",
+        "knife", "cutlery", "storage", "broom", "scrubber", "dishwash", "floor cleaner",
+        "tissue", "tissues", "foil", "glassware", "lunch box", "bucket", "hanger",
+        "tiffin", "pan", "kadai", "pressure cooker", "harpic", "lizol"
     ]),
     # 5. Personal Care, Bath & Beauty
     ("🧴 Personal Care, Bath & Beauty", [
@@ -80,7 +92,8 @@ CATEGORY_KEYWORD_BUCKETS = [
         "bath", "hand wash", "handwash", "soap", "shampoo", "face wash", "facewash",
         "lotion", "cream", "toothpaste", "toothbrush", "deo", "perfume", "sanitary",
         "diaper", "diapers", "shaving", "conditioner", "sunscreen", "body wash",
-        "bodywash", "serum", "cleanse", "dettol", "savlon", "lifebuoy", "nivea", "colgate"
+        "bodywash", "serum", "cleanse", "dettol", "savlon", "lifebuoy", "nivea",
+        "colgate", "pantene"
     ]),
     # 6. Electronics & Gadgets
     ("🎧 Electronics & Gadgets", [
@@ -91,7 +104,173 @@ CATEGORY_KEYWORD_BUCKETS = [
     ])
 ]
 
+_COMPILED_CATEGORY_KEYWORD_BUCKETS = [
+    (bucket_name, [re.compile(rf"\b{re.escape(kw)}\b", re.IGNORECASE) for kw in keywords])
+    for bucket_name, keywords in CATEGORY_KEYWORD_BUCKETS
+]
+
 CATEGORY_BUCKETS = CATEGORY_KEYWORD_BUCKETS
+
+
+# --- Smart Brand & Keyword Discount Cap Engine Rules ---
+
+RULE_A_BRANDS = {
+    "pan aroma", "pan aromas", "divine sutra", "house of festival",
+    "house of festival (hof)", "hof", "igp", "elite utssav", "shubhkart",
+    "om bhakti", "mangaldeep", "gerat elektro", "gsons", "anmol toys",
+    "itoys", "kiara", "ulhaas", "happy living", "le gear", "safari",
+    "lavie sport", "priority", "hammer", "nu republic", "dubstep",
+    "kratos", "motu patlu", "garfield", "paw patrol"
+}
+
+RULE_A_KEYWORDS = [
+    # Pooja & Festive
+    "pooja", "puja", "rakhi", "toran", "shubh labh", "diya", "agarbatti",
+    "dhoop", "camphor", "kapoor", "dani", "aarti", "chowki", "thali",
+    "kumkum", "kum kum", "haldi", "roli", "chawal", "kalash", "shringar",
+    "laddu gopal", "assan", "aasan", "idol", "murti", "statue", "rangoli",
+    "bandhanwar", "mala", "havan", "incense", "decorative", "showpiece",
+    "wall hanging", "shagun",
+    # Lights & Seasonal
+    "lighting chain", "string light", "fairy light", "rice light", "strip light",
+    "led light", "jhalar", "seasonal-decorations", "seasonal decorations",
+    # Toys & Novelty
+    "toy", "toys", "doll", "roll cap", "slime", "balloon", "party",
+    "keychain", "bandana", "selfie stick",
+    # Bedding & Luggage
+    "bedsheet", "comforter", "dohar", "pillow", "pillow cover", "cushion",
+    "curtain", "doormat", "duffle", "daypack", "backpack", "college bag",
+    "trolley", "luggage"
+]
+_RULE_A_BRAND_REGEXES = [re.compile(rf"\b{re.escape(b)}\b", re.IGNORECASE) for b in RULE_A_BRANDS]
+_RULE_A_REGEXES = [re.compile(rf"\b{re.escape(kw)}\b", re.IGNORECASE) for kw in RULE_A_KEYWORDS]
+
+RULE_B_BRANDS = {
+    "home one", "all time", "joyo", "polyset", "ratan", "mastercook",
+    "veer steel", "jayco", "my home", "myhome", "my home scrubz",
+    "my home mopz", "my home expelz", "scrubz", "chakaachak", "b vishal",
+    "anjali", "simply smart", "project eve", "glimmer"
+}
+
+RULE_B_KEYWORDS = [
+    "chopper", "mason jar", "plastic container", "plastic basket",
+    "chopping board", "whisk", "tea strainer", "ice cube tray",
+    "soap case", "cloth clip", "hanger", "hook"
+]
+_RULE_B_BRAND_REGEXES = [re.compile(rf"\b{re.escape(b)}\b", re.IGNORECASE) for b in RULE_B_BRANDS]
+_RULE_B_REGEXES = [re.compile(rf"\b{re.escape(kw)}\b", re.IGNORECASE) for kw in RULE_B_KEYWORDS]
+
+PRIORITY_HOME_BRANDS = {
+    "prestige", "milton", "pigeon", "hawkins", "cello",
+    "scotch-brite", "scotch brite", "borosil", "philips",
+    "wonderchef", "bajaj", "butterfly", "treo", "tupperware", "signoraware"
+}
+_PRIORITY_BRAND_REGEXES = [re.compile(rf"\b{re.escape(pb)}\b", re.IGNORECASE) for pb in PRIORITY_HOME_BRANDS]
+
+RULE_C_KEYWORDS = ["olive oil", "pomace"]
+_RULE_C_REGEXES = [re.compile(rf"\b{re.escape(kw)}\b", re.IGNORECASE) for kw in RULE_C_KEYWORDS]
+
+
+def _matches_brand_in_set(brand: str, brand_set: set, regex_list: List[re.Pattern]) -> bool:
+    """Helper to check if a brand matches an entry in a given set with word boundaries."""
+    if not brand:
+        return False
+    b_norm = brand.lower().strip()
+    if b_norm in brand_set:
+        return True
+    return any(rx.search(b_norm) for rx in regex_list)
+
+
+def is_priority_brand(brand: str) -> bool:
+    """Checks if a brand is recognized as a reputable, high-demand household brand."""
+    if not brand:
+        return False
+    b_lower = brand.lower().strip()
+    if b_lower in PRIORITY_HOME_BRANDS:
+        return True
+    return any(rx.search(b_lower) for rx in _PRIORITY_BRAND_REGEXES)
+
+
+def passes_smart_discount_cap(product: Dict[str, Any], user_min_discount: float = 60.0) -> bool:
+    """
+    Evaluates whether a product passes the Smart Brand & Keyword Discount Cap Engine.
+
+    - Rule A: 90% OFF (or price <= ₹15) Cap for Festive, Pooja, Decor, String Lights,
+              Toys, Bedding, Bags & Inflated Gadget Brands.
+    - Rule B: 85% OFF (or price <= ₹15) Cap for JioMart Private-Label / Generic Home,
+              Plasticware & Deo Brands (exempts Priority Home Brands like Prestige, Milton, etc.).
+    - Rule C: 80% OFF Cap for Olive Oil / Pomace.
+    - Default Rule: User minimum discount (default 60%).
+    """
+    name = (product.get("name") or "").lower()
+    brand = (product.get("brand") or "").lower().strip()
+    cats = " ".join(product.get("categories") or []).lower()
+    l1 = (product.get("l1_slug") or "").lower()
+    l2 = (product.get("l2_slug") or "").lower()
+    l3 = (product.get("l3_slug") or "").lower()
+    search_text = f"{name} {brand} {cats} {l1} {l2} {l3}"
+
+    disc = float(product.get("discount_pct", 0.0))
+    price = float(product.get("effective_price", 0.0))
+
+    # --- Rule A: 90% OFF (or Ultra-Low Price <= 15) Cap ---
+    is_rule_a = False
+    if brand:
+        is_rule_a = _matches_brand_in_set(brand, RULE_A_BRANDS, _RULE_A_BRAND_REGEXES)
+
+    if not is_rule_a:
+        for rx in _RULE_A_BRAND_REGEXES:
+            if rx.search(name):
+                is_rule_a = True
+                break
+
+    if not is_rule_a:
+        for rx in _RULE_A_REGEXES:
+            if rx.search(search_text):
+                is_rule_a = True
+                break
+
+    if is_rule_a:
+        if not (disc >= 90.0 or price <= 15.0):
+            return False
+        return disc >= user_min_discount or price <= 15.0
+
+    # --- Rule B: 85% OFF (or Ultra-Low Price <= 15) Cap ---
+    is_rule_b = False
+    if brand:
+        is_rule_b = _matches_brand_in_set(brand, RULE_B_BRANDS, _RULE_B_BRAND_REGEXES)
+
+    if not is_rule_b:
+        for rx in _RULE_B_BRAND_REGEXES:
+            if rx.search(name):
+                is_rule_b = True
+                break
+
+    if not is_rule_b and not is_priority_brand(brand):
+        for rx in _RULE_B_REGEXES:
+            if rx.search(search_text):
+                is_rule_b = True
+                break
+
+    if is_rule_b:
+        if not (disc >= 85.0 or price <= 15.0):
+            return False
+        return disc >= user_min_discount or price <= 15.0
+
+    # --- Rule C: 80% OFF Cap for Olive Oil ---
+    is_rule_c = False
+    for rx in _RULE_C_REGEXES:
+        if rx.search(search_text):
+            is_rule_c = True
+            break
+
+    if is_rule_c:
+        if not (disc >= 80.0):
+            return False
+        return disc >= user_min_discount
+
+    # --- Default Rule ---
+    return disc >= user_min_discount or price <= 15.0
 
 
 def classify_category_bucket(product: Dict[str, Any]) -> str:
@@ -103,6 +282,7 @@ def classify_category_bucket(product: Dict[str, Any]) -> str:
     l1_slug = str(product.get("l1_slug") or "").strip().lower()
     l2_slug = str(product.get("l2_slug") or "").strip().lower()
     l3_slug = str(product.get("l3_slug") or "").strip().lower()
+    dept = str(product.get("department") or "").strip().lower()
 
     # 1. Deterministic Category Slugs
     # A. Pooja, Seasonal & General (Evaluated first to catch festive/stationery items)
@@ -121,7 +301,19 @@ def classify_category_bucket(product: Dict[str, Any]) -> str:
             l3_slug in pooja_l3_slugs):
         return "🎁 Pooja, Seasonal & General"
 
-    # B. Kitchen, Cookware & Cleaning
+    # B. Personal Care, Bath & Beauty
+    if l1_slug in {"personal-care", "beauty", "mom-baby-care"}:
+        return "🧴 Personal Care, Bath & Beauty"
+
+    # C. Atta, Rice, Dal & Oil
+    if l1_slug == "cooking-essentials" and l2_slug != "dry-fruits-nuts":
+        return "🌾 Atta, Rice, Dal & Oil"
+
+    # D. Dry Fruits, Snacks & Dairy
+    if l1_slug in {"biscuits-drinks-packaged-foods", "fresh-l1"} or l2_slug == "dry-fruits-nuts":
+        return "🥨 Dry Fruits, Snacks & Dairy"
+
+    # E. Kitchen, Cookware & Cleaning
     kitchen_l1_slugs = {"home", "kitchenware-l1", "tableware-l1", "disposables"}
     kitchen_l2_slugs = {
         "dishwash", "dining", "food-wrapping-essentials", "detergents-cleaners",
@@ -134,20 +326,13 @@ def classify_category_bucket(product: Dict[str, Any]) -> str:
     if l1_slug in kitchen_l1_slugs or l2_slug in kitchen_l2_slugs:
         return "🧼 Kitchen, Cookware & Cleaning"
 
-    # C. Atta, Rice, Dal & Oil
-    if l1_slug == "cooking-essentials" and l2_slug != "dry-fruits-nuts":
-        return "🌾 Atta, Rice, Dal & Oil"
-
-    # D. Dry Fruits, Snacks & Dairy
-    if l1_slug in {"biscuits-drinks-packaged-foods", "fresh-l1"} or l2_slug == "dry-fruits-nuts":
-        return "🥨 Dry Fruits, Snacks & Dairy"
-
-    # E. Personal Care, Bath & Beauty
-    if l1_slug in {"personal-care", "beauty", "mom-baby-care"}:
-        return "🧴 Personal Care, Bath & Beauty"
-
     # F. Electronics & Gadgets
-    if l1_slug in {"electronics", "gadgets"} or l2_slug in {"audio", "small-appliances", "electronics"}:
+    electronics_l1_slugs = {
+        "electronics", "gadgets", "mobiles-tablets", "home-appliances", "cameras",
+        "computers-tablets", "audio", "personal-care-appliances", "smart-devices",
+        "office-devices", "gaming", "tv-video-appliances", "large-appliances"
+    }
+    if dept == "electronics" or l1_slug in electronics_l1_slugs or l2_slug in {"audio", "small-appliances", "electronics"}:
         return "🎧 Electronics & Gadgets"
 
     # 2. Fallback Regex Word-Boundary Keyword Matching
@@ -155,13 +340,13 @@ def classify_category_bucket(product: Dict[str, Any]) -> str:
         f"{product.get('name', '')} "
         f"{product.get('brand', '')} "
         f"{' '.join(product.get('categories', []))} "
+        f"{l1_slug} {l2_slug} {l3_slug} "
         f"{product.get('url', '')}"
     ).lower()
 
-    for bucket_name, keywords in CATEGORY_KEYWORD_BUCKETS:
-        for kw in keywords:
-            pattern = rf"\b{re.escape(kw)}\b"
-            if re.search(pattern, search_text, re.IGNORECASE):
+    for bucket_name, regex_list in _COMPILED_CATEGORY_KEYWORD_BUCKETS:
+        for rx in regex_list:
+            if rx.search(search_text):
                 return bucket_name
 
     return "🎁 Pooja, Seasonal & General"
@@ -190,21 +375,6 @@ def filter_by_category_code(products: List[Dict[str, Any]], cat_code: str) -> Li
     return [p for p in products if (p.get("category_bucket") or classify_category_bucket(p)) == target_bucket_name]
 
 
-PRIORITY_HOME_BRANDS = {
-    "prestige", "milton", "pigeon", "hawkins", "cello",
-    "scotch-brite", "scotch brite", "borosil", "philips",
-    "wonderchef", "bajaj", "butterfly", "treo", "tupperware", "signoraware"
-}
-
-
-def is_priority_brand(brand: str) -> bool:
-    """Checks if a brand is recognized as a reputable, high-demand household brand."""
-    if not brand:
-        return False
-    b_lower = brand.lower().strip()
-    return any(pb in b_lower for pb in PRIORITY_HOME_BRANDS)
-
-
 # --- Deal Diffing & Daily Alert Engine ---
 
 def get_current_ist_date() -> str:
@@ -218,43 +388,44 @@ def analyze_and_update_deals(
     current_products: List[Dict[str, Any]],
     pincode: str,
     is_master_digest: bool = False,
-    commit_alerts: bool = True
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    commit_alerts: bool = True,
+    user_min_discount: float = 60.0
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     Compares current deals against historical database records with hybrid 7-day cooldown.
     
-    Separates items into:
-    - main_deals: Core essentials, priority home brands, new deals, and price drops.
-    - home_deals_pool: Suppressed static/all Home & Kitchen items (accessible via Telegram button).
-    - pooja_deals_pool: Suppressed static/all Pooja & Seasonal items (accessible via Telegram button).
-    - stale_deals: Items already alerted today or without changes.
+    Filters products through passes_smart_discount_cap(p, user_min_discount=user_min_discount).
+    All categories flow directly into main_deals without category suppression.
+    
+    When commit_alerts=False (interactive /deals, /more, /search, category buttons):
+      Returns all matching deals in main_deals without overwriting last_alert_date.
+    
+    When commit_alerts=True (scheduled broadcasts):
+      Only includes genuinely changed deals (NEW, PRICE_DROP, RESTOCKED, DISCOUNT_UP,
+      or WEEKLY TOP PICK / is_master_digest) and stamps last_alert_date=today_date.
     
     Returns:
-        (main_deals, home_deals_pool, pooja_deals_pool, stale_deals)
+        (main_deals, stale_deals)
     """
     today_date = get_current_ist_date()
     today_dt = datetime.datetime.strptime(today_date, "%Y-%m-%d").date()
 
-    main_deals = []
-    home_deals_pool = []
-    pooja_deals_pool = []
-    stale_deals = []
+    main_deals: List[Dict[str, Any]] = []
+    stale_deals: List[Dict[str, Any]] = []
 
     for p in current_products:
+        # 1. Apply Smart Brand & Keyword Discount Cap Engine
+        if not passes_smart_discount_cap(p, user_min_discount=user_min_discount):
+            continue
+
         uid = str(p.get("uid") or p.get("url") or p.get("name"))
         curr_price = float(p.get("effective_price", 0.0))
         curr_disc = float(p.get("discount_pct", 0.0))
         curr_stock = bool(p.get("in_stock", True))
-        brand = p.get("brand", "")
-        bucket = classify_category_bucket(p)
+        bucket = p.get("category_bucket") or classify_category_bucket(p)
         p["category_bucket"] = bucket
 
-        is_home = (bucket == "🧼 Kitchen, Cookware & Cleaning")
-        is_pooja = (bucket == "🎁 Pooja, Seasonal & General")
-        is_prio = is_priority_brand(brand)
-
         history = get_product_history(uid, pincode)
-
         p_copy = dict(p)
 
         if not history:
@@ -307,33 +478,18 @@ def analyze_and_update_deals(
         p_copy["diff_tag"] = diff_tag
         p_copy["diff_reason"] = diff_reason
 
-        # Enforce Category Hiding across ALL diff states:
-        # 1. Pooja deals: Always route to pooja_deals_pool, never to main_deals
-        if is_pooja:
-            pooja_deals_pool.append(p_copy)
-            upsert_product_history(p, pincode)
-
-        # 2. Non-priority Home deals: Always route to home_deals_pool, never to main_deals
-        elif is_home and not is_prio:
-            home_deals_pool.append(p_copy)
-            upsert_product_history(p, pincode)
-
-        # 3. Core essentials, electronics, personal care, OR Priority Home Brands (Prestige/Milton/etc.)
-        else:
-            if is_home and is_prio:
-                home_deals_pool.append(p_copy)
-
-            if commit_alerts:
-                # Scheduled broadcast: only alert on genuine price changes/refreshes
-                if diff_type != DiffType.STALE:
-                    main_deals.append(p_copy)
-                    upsert_product_history(p, pincode, last_alert_date=today_date, last_alert_price=curr_price)
-                else:
-                    stale_deals.append(p_copy)
-                    upsert_product_history(p, pincode)
-            else:
-                # Interactive UI browsing (/deals, /more, /search): display active deals
+        if commit_alerts:
+            # Scheduled broadcast: only alert on genuine price changes/refreshes
+            if diff_type != DiffType.STALE:
                 main_deals.append(p_copy)
+                upsert_product_history(p, pincode, last_alert_date=today_date, last_alert_price=curr_price)
+            else:
+                stale_deals.append(p_copy)
                 upsert_product_history(p, pincode)
+        else:
+            # Interactive UI browsing (/deals, /more, /search, category buttons):
+            # Display active deals without altering last_alert_date
+            main_deals.append(p_copy)
+            upsert_product_history(p, pincode)
 
-    return main_deals, home_deals_pool, pooja_deals_pool, stale_deals
+    return main_deals, stale_deals
