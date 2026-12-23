@@ -12,7 +12,7 @@ A high-performance, ad-free JioMart deal engine and interactive Telegram Bot. It
 
 2. **🧠 Smart Brand & Keyword Discount Cap Engine**:
    - Replaces crude category hiding with intelligent discount thresholds:
-     - **Rule A (90% OFF or price &le; ₹15)**: Caps inflated festive, pooja, torans, Rakhis, LED string lights, toys, dolls, bedding, doormats, backpacks, and novelty gadget brands (*Pan Aroma, Shubhkart, Safari, Hammer, Nu Republic, itoys, etc.*).
+     - **Rule A (90% OFF or price &le; ₹15)**: Caps inflated festive, pooja, torans, Rakhis, LED string lights, toys, dolls, bedding, doormats, backpacks, and novelty gadget brands (*Pan Aroma, Shubhkart, Safari, Hammer, Nu Republic, itoys, etc.*). Staple keywords (`haldi`, `chawal`, `thali`) are excluded and priority home brands are exempt from Rule A keyword caps.
      - **Rule B (85% OFF or price &le; ₹15)**: Caps private-label & generic plasticware/home items (*Home One, Joyo, Polyset, Ratan, Jayco, Scrubz, etc.*), while allowing high-quality priority home brands (*Prestige, Milton, Pigeon, Hawkins, Cello, Scotch-Brite, Borosil, Philips, etc.*) at the normal discount threshold.
      - **Rule C (80% OFF)**: Caps olive oil & pomace to prevent high-MRP inflated listings from cluttering deals.
      - **Default Rule**: Requires `discount_pct >= user_min_discount` (default 60%).
@@ -38,9 +38,10 @@ A high-performance, ad-free JioMart deal engine and interactive Telegram Bot. It
    - Tap **"⏩ Next 10 Pages"** or type `/more` to advance across pages 11–20, 21–30, etc.
    - Search any keyword in real-time: `/search ghee`, `/search almond`, `/search chopper`.
 
-6. **⏰ Two-Tier Scheduled Broadcasts**:
-   - **12:02 AM IST (Daily Master Digest)**: Resets daily memory and broadcasts the full top categorized deals of the day.
-   - **Hourly Radar (:02 past every hour IST)**: Runs 24 times daily to detect fresh price drops, restocks, or new deals (completely silent if no deals changed).
+6. **⏰ Two-Tier Scheduled Broadcasts (`bot.py`)**:
+   - **12:02 AM IST (Daily Master Digest)**: Sends top eligible deals for each user's threshold and stamps only delivered deals.
+   - **Hourly Radar (:02 past every hour IST)**: Runs 24 times daily to detect fresh price drops, restocks, or new deals (silent if no deals changed; 7-day anti-repeat cooldown).
+   - *(When using the standalone laptop notifier `telegram_notifier.py --dedup`, it runs the same 7-day cooldown and silently skips unchanged deals; pass `--daily-digest` when you want a full digest.)*
 
 ---
 
@@ -73,12 +74,15 @@ A high-performance, ad-free JioMart deal engine and interactive Telegram Bot. It
 A lightweight browser bookmarklet that runs directly on [jiomart.com](https://www.jiomart.com) and displays deals in an interactive slide-over drawer with instant category and search filters.
 
 ### Key Bookmarklet Features
-- **Smart Brand & Keyword Cap Engine**: Built-in 90% / 85% / 80% discount cap logic matching the bot.
+- **Smart Brand & Keyword Cap Engine**: Built-in 90% / 85% / 80% discount cap logic matching the bot (with `haldi`/`chawal`/`thali` removed from Rule A and priority home brands exempt from Rule A keywords).
+- **Deterministic Category Tabs**: Matches `deal_differ.py` precedence — Pooja/Festive items stay under `Pooja & Festive`, dry fruits route to `Snacks & Dry Fruits` (no duplication in `Atta, Rice & Oil`), and live Electronics slugs (`wearables-smart-tech-l1`, `tv-home-entertainment`, `audio-smart-home-l1`, `smart-watches`) classify properly under `Electronics`.
 - **🛡️ Smart Filter Toggle**: One-click chip in controls to toggle raw vs. smart-filtered results.
 - **Discount Threshold Chips**: Configurable `[50%, 60%, 70%, 75%, 80%, 85%]` chips (default 60%).
 - **Non-Destructive Live Search**: Search input never loses focus or selection during keystrokes.
-- **⏩ Load Next 5 Pages**: Seamless in-drawer pagination beyond page 6 (with UID deduplication and API error reporting).
+- **⏩ Load Next 5 Pages**: Scans 6 pages initially (~72 items due to JioMart's ~12 items/page API cap) and loads 5 more pages per click — even when the current filter shows 0 results. Includes UID deduplication, stale-request cancellation, and a visible API error banner.
 - **Auto-Location Detection**: Reads location from JioMart's `app_location_details` cookie, localStorage, or header DOM.
+
+> Note: Keep [`bookmarklet/jiomart_deals.js`](bookmarklet/jiomart_deals.js) and [`jiomart_deals.js`](jiomart_deals.js) in sync — jsDelivr serves `bookmarklet/jiomart_deals.js` from `@main` (edge cache can take up to 12 hours to refresh after a push).
 
 ### Desktop Installation (Chrome / Edge / Firefox / Safari / Brave)
 1. Open [`index.html`](index.html) or visit the hosted landing page.
@@ -97,32 +101,73 @@ javascript:(function(){var d=document,s=d.createElement('script');s.src='https:/
 
 ## 🖥️ Recommended: Scheduled Laptop Run (India IP)
 
-JioMart sits behind Akamai and returns `HTTP 403 Access Denied` to non-India cloud datacenter IPs (such as Render Free). Running `telegram_notifier.py` from your laptop in India avoids Akamai blocks with zero hosting cost:
+JioMart runs behind **Akamai** and returns `HTTP 403 Access Denied` to non-India cloud datacenter IPs (including Render Free), while responding `HTTP 200` from an Indian home IP. Running [`telegram_notifier.py`](telegram_notifier.py) on your laptop avoids Akamai blocks at zero cost.
 
+### 1. Configure `.env`
+Copy [`.env.example`](.env.example) to `.env` and fill in:
+
+```env
+TELEGRAM_BOT_TOKEN=your_bot_token_here
+TELEGRAM_CHAT_ID=your_telegram_user_id
+JIOMART_PINCODE=560045
+```
+
+### 2. Test Locally
 ```powershell
+# Preview formatted deals without sending or modifying jiomart_bot.db
+python telegram_notifier.py --dedup --max-pages 6 --dry-run
+
+# Send real deduplicated deals and append output to notifier.log
 python telegram_notifier.py --dedup --log-file notifier.log
 ```
 
-Set `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and `JIOMART_PINCODE` in `.env`, then schedule it via **Windows Task Scheduler** (use `pythonw.exe` for silent background runs).
+Useful flags:
+- `--dedup` — Skips unchanged deals already alerted in the last 7 days (stored in `jiomart_bot.db` next to the script); exits silently if nothing new matches. Stamps deals only after Telegram accepts them.
+- `--daily-digest` — Sends top deals regardless of the 7-day cooldown.
+- `--min-discount 60` / `--limit 20` / `--max-pages 15` / `--dept groceries`
+- `--log-file <path>` — Appends timestamped logs (recommended with `pythonw.exe`).
 
-## 🚀 Cloud Deployment (Render + cron-job.org — Note: Akamai 403)
+### 3. Schedule Hourly on Windows (Task Scheduler)
+Run in PowerShell (adjust paths if your repo folder or Python path differs):
 
-> Note: Render Free's non-India datacenter IPs are blocked (`HTTP 403 Access Denied`) by JioMart's Akamai WAF. Use a laptop schedule or an India-allowed IP instead.
+```powershell
+$repo = "d:\Projects\Jiomart"
+$pyw  = Join-Path (Split-Path (Get-Command python).Source) "pythonw.exe"
+$action   = New-ScheduledTaskAction -Execute $pyw -Argument "$repo\telegram_notifier.py --dedup --log-file $repo\notifier.log" -WorkingDirectory $repo
+$now      = Get-Date
+$startAt  = Get-Date -Hour $now.Hour -Minute 2 -Second 0
+if ($startAt -le $now) { $startAt = $startAt.AddHours(1) }
+$trigger  = New-ScheduledTaskTrigger -Once -At $startAt -RepetitionInterval (New-TimeSpan -Hours 1)
+$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName "JioMartDealsNotifier" -Action $action -Trigger $trigger -Settings $settings -Description "Hourly JioMart deals Telegram notifier (India IP, deduplicated via SQLite)" -Force
+```
 
-1. **Deploy on Render**:
-   - Connect your GitHub repository as a **Free Web Service** (or use the included `render.yaml` Blueprint).
-   - Build Command: `pip install -r requirements.txt`
-   - Start Command: `python bot.py`
-   - Health Check Path: `/health`
-   - Environment Variables:
-     - `TELEGRAM_BOT_TOKEN = <your_token>`
-     - `SEED_USER_ID = <your_telegram_user_id>` *(recommended on Render Free so restarts never lose your subscription)*
-     - `SEED_PINCODE = <your_6_digit_pincode>` *(e.g. `560045`)*
-     - Optional: `SEED_MIN_DISCOUNT = 60`, `SEED_CITY`, `SEED_STATE`
+Manage the task:
+```powershell
+Get-ScheduledTaskInfo -TaskName "JioMartDealsNotifier"   # Next / last run time
+Start-ScheduledTask -TaskName "JioMartDealsNotifier"     # Trigger immediately
+Get-Content d:\Projects\Jiomart\notifier.log -Tail 40    # View recent logs
+Unregister-ScheduledTask -TaskName "JioMartDealsNotifier" -Confirm:$false
+```
 
-2. **Keep-Alive with cron-job.org**:
-   - Create a free job on [cron-job.org](https://cron-job.org) that pings `https://your-app.onrender.com/health` every **10 minutes** (30s timeout).
-   - Using `/health` sends a lean 2-byte `OK` response instead of the full HTML landing page, ensuring **zero cold starts** so hourly radar broadcasts run reliably 24/7.
+- Runs silently in the background via `pythonw.exe` (no console popup).
+- Only fires when your laptop is awake (`StartWhenAvailable` catches up after wake/boot).
+- To use the **interactive Telegram commands** (`/deals`, `/search`, `/categories`) locally instead, run `python bot.py` — **suspend any cloud Render instance first** to avoid Telegram `409 Conflict` errors between two pollers.
+
+---
+
+## 🚀 Cloud Deployment (Render — Blocked by Akamai 403)
+
+> **Important:** Render Free's non-India datacenter IPs receive `HTTP 403 Access Denied` from JioMart's Akamai WAF on `/api/service/application/logistics/v1.0/pincode/...`. Suspend your Render service and disable `cron-job.org` unless you host from an IP that JioMart allows.
+
+For reference (if deploying to an allowed host or using [`render.yaml`](render.yaml)):
+- Build Command: `pip install -r requirements.txt`
+- Start Command: `python bot.py` *(stdout is line-buffered in `bot.py`; `render.yaml` also sets `PYTHONUNBUFFERED=1`)*
+- Health Check Path: `/health` *(returns a lean 2-byte `OK` and increments `/status` keep-alive pings)*
+- Environment Variables: `TELEGRAM_BOT_TOKEN`, plus `SEED_USER_ID`, `SEED_PINCODE`, and optional `SEED_MIN_DISCOUNT` / `SEED_CITY` / `SEED_STATE` / `SEED_FIRST_NAME` so ephemeral restarts re-seed your subscription automatically.
+- Keep-Alive (`cron-job.org`): `https://your-app.onrender.com/health` with schedule `*/10 * * * *` (or `2,12,22,32,42,52 * * * *` to align with `:02` hourly radar), 30s timeout.
+
+*(Note: `telegram_notifier.py` only calls `sendMessage` and never polls `getUpdates`, though suspending Render is still recommended to avoid wasting free-tier hours.)*
 
 ---
 
