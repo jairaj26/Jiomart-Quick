@@ -25,7 +25,7 @@ JioMart Smart Deal Diffing & Categorization Engine
 import re
 import datetime
 from typing import Dict, List, Any, Tuple, Optional
-from database import get_product_history, upsert_product_history, mark_products_alerted
+from database import get_product_histories, upsert_product_history_batch
 
 
 class DiffType:
@@ -126,8 +126,8 @@ RULE_A_BRANDS = {
 RULE_A_KEYWORDS = [
     # Pooja & Festive
     "pooja", "puja", "rakhi", "toran", "shubh labh", "diya", "agarbatti",
-    "dhoop", "camphor", "kapoor", "dani", "aarti", "chowki", "thali",
-    "kumkum", "kum kum", "haldi", "roli", "chawal", "kalash", "shringar",
+    "dhoop", "camphor", "kapoor", "dani", "aarti", "chowki",
+    "kumkum", "kum kum", "roli", "kalash", "shringar",
     "laddu gopal", "assan", "aasan", "idol", "murti", "statue", "rangoli",
     "bandhanwar", "mala", "havan", "incense", "decorative", "showpiece",
     "wall hanging", "shagun",
@@ -224,7 +224,7 @@ def passes_smart_discount_cap(product: Dict[str, Any], user_min_discount: float 
                 is_rule_a = True
                 break
 
-    if not is_rule_a:
+    if not is_rule_a and not is_priority_brand(brand):
         for rx in _RULE_A_REGEXES:
             if rx.search(search_text):
                 is_rule_a = True
@@ -330,9 +330,10 @@ def classify_category_bucket(product: Dict[str, Any]) -> str:
     electronics_l1_slugs = {
         "electronics", "gadgets", "mobiles-tablets", "home-appliances", "cameras",
         "computers-tablets", "audio", "personal-care-appliances", "smart-devices",
-        "office-devices", "gaming", "tv-video-appliances", "large-appliances"
+        "office-devices", "gaming", "tv-video-appliances", "large-appliances",
+        "wearables-smart-tech-l1", "tv-home-entertainment", "audio-smart-home-l1"
     }
-    if dept == "electronics" or l1_slug in electronics_l1_slugs or l2_slug in {"audio", "small-appliances", "electronics"}:
+    if dept == "electronics" or l1_slug in electronics_l1_slugs or l2_slug in {"audio", "small-appliances", "electronics", "smart-watches"}:
         return "🎧 Electronics & Gadgets"
 
     # 2. Fallback Regex Word-Boundary Keyword Matching
@@ -413,19 +414,29 @@ def analyze_and_update_deals(
     main_deals: List[Dict[str, Any]] = []
     stale_deals: List[Dict[str, Any]] = []
 
+    eligible: List[Tuple[Dict[str, Any], str]] = []
+    seen_uids = set()
     for p in current_products:
         # 1. Apply Smart Brand & Keyword Discount Cap Engine
         if not passes_smart_discount_cap(p, user_min_discount=user_min_discount):
             continue
-
         uid = str(p.get("uid") or p.get("url") or p.get("name"))
+        if uid in seen_uids:
+            continue
+        seen_uids.add(uid)
+        eligible.append((p, uid))
+
+    histories = get_product_histories([uid for _, uid in eligible], pincode)
+    db_updates: List[Dict[str, Any]] = []
+
+    for p, uid in eligible:
         curr_price = float(p.get("effective_price", 0.0))
         curr_disc = float(p.get("discount_pct", 0.0))
         curr_stock = bool(p.get("in_stock", True))
         bucket = p.get("category_bucket") or classify_category_bucket(p)
         p["category_bucket"] = bucket
 
-        history = get_product_history(uid, pincode)
+        history = histories.get(uid)
         p_copy = dict(p)
 
         if not history:
@@ -437,7 +448,8 @@ def analyze_and_update_deals(
             prev_disc = float(history.get("discount_pct", curr_disc))
             prev_stock = bool(history.get("in_stock", True))
             last_alert_date_str = history.get("last_alert_date")
-            last_alert_price = float(history.get("last_alert_price") or prev_price)
+            raw_last_alert_price = history.get("last_alert_price")
+            last_alert_price = prev_price if raw_last_alert_price is None else float(raw_last_alert_price)
 
             days_since_alert = 999
             if last_alert_date_str:
@@ -451,7 +463,11 @@ def analyze_and_update_deals(
             has_disc_increase = curr_disc >= (prev_disc + 2.0)
             was_restocked = not prev_stock and curr_stock
 
-            if has_price_drop:
+            if last_alert_date_str is None:
+                diff_type = DiffType.NEW
+                diff_tag = "🆕 NEW DEAL"
+                diff_reason = "First time alerted at high discount"
+            elif has_price_drop:
                 drop_amt = min(prev_price, last_alert_price) - curr_price
                 diff_type = DiffType.PRICE_DROP
                 diff_tag = f"📉 PRICE DROP (-₹{drop_amt:,.0f})"
@@ -482,14 +498,15 @@ def analyze_and_update_deals(
             # Scheduled broadcast: only alert on genuine price changes/refreshes
             if diff_type != DiffType.STALE:
                 main_deals.append(p_copy)
-                upsert_product_history(p, pincode, last_alert_date=today_date, last_alert_price=curr_price)
+                db_updates.append({"product": p, "last_alert_date": today_date, "last_alert_price": curr_price})
             else:
                 stale_deals.append(p_copy)
-                upsert_product_history(p, pincode)
+                db_updates.append({"product": p, "last_alert_date": None, "last_alert_price": None})
         else:
             # Interactive UI browsing (/deals, /more, /search, category buttons):
             # Display active deals without altering last_alert_date
             main_deals.append(p_copy)
-            upsert_product_history(p, pincode)
+            db_updates.append({"product": p, "last_alert_date": None, "last_alert_price": None})
 
+    upsert_product_history_batch(db_updates, pincode)
     return main_deals, stale_deals

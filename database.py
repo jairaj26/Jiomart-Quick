@@ -129,7 +129,6 @@ def init_db() -> None:
 
         # 6. Safe cleanup & hygiene migrations
         try:
-            cursor.execute("DELETE FROM user_blocked_keywords WHERE keyword IN ('rakhi', 'pooja', 'puja', 'agarbatti', 'dhoop', 'toran', 'diya', 'camphor', 'kapoor', 'dani', 'aarti', 'chowki', 'thali')")
             cursor.execute("DELETE FROM users WHERE username IN ('test_nav', 'testuser') OR nav_category = 'cat_attar'")
             cursor.execute("UPDATE users SET deal_limit = 20 WHERE deal_limit < 20")
             cursor.execute("DELETE FROM product_history WHERE product_uid NOT GLOB '[0-9]*' OR product_uid GLOB '*[^0-9]*'")
@@ -137,6 +136,58 @@ def init_db() -> None:
             pass
 
         conn.commit()
+
+
+def seed_user_from_env(resolve_location_fn: Optional[Any] = None) -> Optional[Dict[str, Any]]:
+    """
+    Optionally seeds an initial subscriber from environment variables on boot.
+    Useful on ephemeral hosts (e.g. Render Free) so restarts never drop the owner.
+    Never overwrites a user who already has a saved pincode.
+    """
+    raw_user_id = os.environ.get("SEED_USER_ID", "").strip()
+    seed_pincode = os.environ.get("SEED_PINCODE", "").strip()
+    if not raw_user_id or not seed_pincode:
+        return None
+    if not raw_user_id.isdigit() or not (len(seed_pincode) == 6 and seed_pincode.isdigit()):
+        print("Seed warning: SEED_USER_ID must be numeric and SEED_PINCODE must be 6 digits.")
+        return None
+
+    user_id = int(raw_user_id)
+    existing = get_user(user_id)
+    if existing and existing.get("pincode"):
+        return existing
+
+    city = os.environ.get("SEED_CITY", "").strip()
+    state = os.environ.get("SEED_STATE", "").strip()
+    if (not city or not state) and resolve_location_fn is not None:
+        try:
+            resolved = resolve_location_fn(seed_pincode)
+            if resolved:
+                city = city or resolved.get("city", "")
+                state = state or resolved.get("state", "")
+        except Exception:
+            pass
+
+    raw_min_disc = os.environ.get("SEED_MIN_DISCOUNT", "").strip()
+    min_disc: Optional[float] = None
+    if raw_min_disc:
+        try:
+            val = float(raw_min_disc)
+            if 1 <= val <= 95:
+                min_disc = val
+        except ValueError:
+            pass
+
+    first_name = os.environ.get("SEED_FIRST_NAME", "").strip() or None
+    return save_or_update_user(
+        user_id=user_id,
+        first_name=first_name,
+        pincode=seed_pincode,
+        city=city or "Unknown",
+        state=state or "",
+        min_discount=min_disc,
+        is_active=True
+    )
 
 
 # --- User Management Operations ---
@@ -160,12 +211,14 @@ def save_or_update_user(
     min_discount: Optional[float] = None,
     is_active: Optional[bool] = None
 ) -> Dict[str, Any]:
-    """Creates or updates a user profile."""
+    """Creates or updates a user profile using a single database connection."""
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with get_db_connection() as conn:
         cursor = conn.cursor()
-        existing = get_user(user_id)
-        
+        cursor.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
+        existing_row = cursor.fetchone()
+        existing = dict(existing_row) if existing_row else None
+
         if existing:
             new_username = username if username is not None else existing.get("username")
             new_fname = first_name if first_name is not None else existing.get("first_name")
@@ -173,7 +226,7 @@ def save_or_update_user(
             new_city = city if city is not None else existing.get("city")
             new_state = state if state is not None else existing.get("state")
             new_disc = min_discount if min_discount is not None else existing.get("min_discount", 60.0)
-            new_active = is_active if is_active is not None else existing.get("is_active", 1)
+            new_active = (1 if is_active else 0) if is_active is not None else existing.get("is_active", 1)
 
             cursor.execute("""
                 UPDATE users
@@ -192,13 +245,15 @@ def save_or_update_user(
                 pincode or "",
                 city or "",
                 state or "",
-                min_discount or 60.0,
+                min_discount if min_discount is not None else 60.0,
                 1 if is_active is None or is_active else 0,
                 now,
                 now
             ))
         conn.commit()
-    return get_user(user_id) or {}
+        cursor.execute("SELECT * FROM users WHERE user_id = ?", (user_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else {}
 
 
 def update_user_pincode(user_id: int, pincode: str, city: str, state: str) -> None:
@@ -376,6 +431,81 @@ def upsert_product_history(
         conn.commit()
 
 
+def get_product_histories(product_uids: List[str], pincode: str) -> Dict[str, Dict[str, Any]]:
+    """Batch-fetches historical price/discount records for a list of products in one connection."""
+    if not product_uids:
+        return {}
+    unique_uids = list(dict.fromkeys(str(u) for u in product_uids if u))
+    results: Dict[str, Dict[str, Any]] = {}
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        for i in range(0, len(unique_uids), 500):
+            chunk = unique_uids[i:i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            cursor.execute(
+                f"SELECT * FROM product_history WHERE pincode = ? AND product_uid IN ({placeholders})",
+                [pincode, *chunk]
+            )
+            for row in cursor.fetchall():
+                d = dict(row)
+                results[str(d["product_uid"])] = d
+    return results
+
+
+def upsert_product_history_batch(records: List[Dict[str, Any]], pincode: str) -> None:
+    """Batch-inserts or updates product price history records in a single transaction."""
+    if not records:
+        return
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    params = []
+    for rec in records:
+        product = rec["product"]
+        uid = str(product.get("uid") or product.get("url") or product.get("name"))
+        params.append((
+            uid,
+            pincode,
+            product.get("name", ""),
+            product.get("brand", ""),
+            product.get("category_bucket") or "",
+            product.get("effective_price", 0.0),
+            product.get("mrp", 0.0),
+            product.get("discount_pct", 0.0),
+            product.get("savings", 0.0),
+            1 if product.get("in_stock", True) else 0,
+            product.get("url", ""),
+            product.get("quantity", ""),
+            rec.get("last_alert_date"),
+            rec.get("last_alert_price"),
+            now,
+            now
+        ))
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.executemany("""
+            INSERT INTO product_history (
+                product_uid, pincode, name, brand, category_bucket, effective_price, mrp,
+                discount_pct, savings, in_stock, url, quantity, last_alert_date, last_alert_price,
+                was_present_previous_cycle, first_seen_at, last_seen_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            ON CONFLICT(product_uid, pincode) DO UPDATE SET
+                name = excluded.name,
+                brand = excluded.brand,
+                category_bucket = CASE WHEN excluded.category_bucket != '' THEN excluded.category_bucket ELSE product_history.category_bucket END,
+                effective_price = excluded.effective_price,
+                mrp = excluded.mrp,
+                discount_pct = excluded.discount_pct,
+                savings = excluded.savings,
+                in_stock = excluded.in_stock,
+                url = excluded.url,
+                quantity = excluded.quantity,
+                last_alert_date = COALESCE(excluded.last_alert_date, product_history.last_alert_date),
+                last_alert_price = COALESCE(excluded.last_alert_price, product_history.last_alert_price),
+                was_present_previous_cycle = 1,
+                last_seen_at = excluded.last_seen_at
+        """, params)
+        conn.commit()
+
+
 def mark_products_alerted(product_uids: List[str], pincode: str, alert_date: str) -> None:
     """Updates the last_alert_date for a batch of products in a pincode."""
     if not product_uids:
@@ -387,6 +517,24 @@ def mark_products_alerted(product_uids: List[str], pincode: str, alert_date: str
             SET last_alert_date = ?
             WHERE product_uid = ? AND pincode = ?
         """, [(alert_date, uid, pincode) for uid in product_uids])
+        conn.commit()
+
+
+def mark_products_alerted_with_price(
+    alerts: List[Tuple[str, float]],
+    pincode: str,
+    alert_date: str
+) -> None:
+    """Updates last_alert_date and last_alert_price only for deals actually delivered."""
+    if not alerts:
+        return
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.executemany("""
+            UPDATE product_history
+            SET last_alert_date = ?, last_alert_price = ?
+            WHERE product_uid = ? AND pincode = ?
+        """, [(alert_date, float(price), str(uid), pincode) for uid, price in alerts])
         conn.commit()
 
 
@@ -456,6 +604,16 @@ def record_slot_execution(slot_key: str, deals_sent: int = 0, info: str = "") ->
             VALUES (?, ?, ?, ?)
         """, (slot_key, now, deals_sent, info))
         conn.commit()
+
+
+def prune_scheduler_history(keep_days: int = 30) -> int:
+    """Removes scheduler execution rows older than keep_days."""
+    cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=keep_days)).isoformat()
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM scheduler_history WHERE executed_at < ?", (cutoff,))
+        conn.commit()
+        return cursor.rowcount
 
 
 # Initialize schema automatically when module is loaded

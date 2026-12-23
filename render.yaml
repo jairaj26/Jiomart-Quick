@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: jiomart-quick
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /health
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: SEED_USER_ID
+        sync: false
+      - key: SEED_PINCODE
+        sync: false
+      - key: SEED_MIN_DISCOUNT
+        value: "60"

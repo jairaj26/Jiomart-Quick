@@ -88,42 +88,67 @@ if os.name == 'nt':
         pass
 
 
-def http_get(url: str, headers: Optional[Dict[str, str]] = None, timeout: int = 10) -> Tuple[int, Any]:
-    """Robust HTTP GET request using thread-local requests session or urllib."""
+def http_get(
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: int = 10,
+    retries: int = 0
+) -> Tuple[int, Any]:
+    """Robust HTTP GET request using thread-local requests session or urllib with optional retry."""
     hdrs = headers.copy() if headers else {}
     if "User-Agent" not in hdrs and "user-agent" not in hdrs:
         hdrs["User-Agent"] = DEFAULT_USER_AGENT
 
-    session = get_http_session()
-    if HAS_REQUESTS and session is not None:
-        try:
-            with session.get(url, headers=hdrs, timeout=timeout) as resp:
-                try:
-                    data = resp.json()
-                except Exception:
-                    data = resp.text
-                return resp.status_code, data
-        except Exception as e:
-            return 0, str(e)
-    else:
-        req = urllib.request.Request(url, headers=hdrs)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as response:
-                status = response.getcode()
-                raw = response.read().decode('utf-8')
-                try:
-                    data = json.loads(raw)
-                except Exception:
-                    data = raw
-                return status, data
-        except urllib.error.HTTPError as e:
+    retryable_statuses = (0, 429, 500, 502, 503, 504)
+    status, data = 0, ""
+
+    for attempt in range(max(0, retries) + 1):
+        retry_after: Optional[float] = None
+        session = get_http_session()
+        if HAS_REQUESTS and session is not None:
             try:
-                data = json.loads(e.read().decode('utf-8'))
-            except Exception:
-                data = str(e)
-            return e.code, data
-        except Exception as e:
-            return 0, str(e)
+                with session.get(url, headers=hdrs, timeout=timeout) as resp:
+                    status = resp.status_code
+                    if status == 429:
+                        ra = resp.headers.get("Retry-After")
+                        if ra and ra.isdigit():
+                            retry_after = min(float(ra), 10.0)
+                    try:
+                        data = resp.json()
+                    except Exception:
+                        data = resp.text
+            except Exception as e:
+                status, data = 0, str(e)
+        else:
+            req = urllib.request.Request(url, headers=hdrs)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as response:
+                    status = response.getcode()
+                    raw = response.read().decode('utf-8')
+                    try:
+                        data = json.loads(raw)
+                    except Exception:
+                        data = raw
+            except urllib.error.HTTPError as e:
+                status = e.code
+                if status == 429:
+                    ra = e.headers.get("Retry-After")
+                    if ra and ra.isdigit():
+                        retry_after = min(float(ra), 10.0)
+                try:
+                    data = json.loads(e.read().decode('utf-8'))
+                except Exception:
+                    data = str(e)
+            except Exception as e:
+                status, data = 0, str(e)
+
+        if status not in retryable_statuses or attempt >= retries:
+            return status, data
+
+        delay = retry_after if retry_after is not None else min(1.5 * (attempt + 1), 5.0)
+        time.sleep(delay)
+
+    return status, data
 
 
 # --- Location Services ---
@@ -254,8 +279,11 @@ def fetch_delivery_promise(loc_info: Dict[str, Any]) -> Dict[str, Any]:
 
 # --- Product Fetcher ---
 class JioMartProductFetcher:
-    def __init__(self, pincode: Optional[str] = None):
+    def __init__(self, pincode: Optional[str] = None, strict_pincode: bool = False):
         self.pincode = pincode
+        self.strict_pincode = strict_pincode
+        self.location_resolved: bool = False
+        self.delivery_resolved: bool = False
         self.location_info: Dict[str, Any] = {}
         self.delivery_info: Dict[str, Any] = {}
         self._init_location()
@@ -293,6 +321,8 @@ class JioMartProductFetcher:
                         self.delivery_info = delivery
                         self.pincode = pin_to_try
                         self.location_info = resolved
+                        self.location_resolved = True
+                        self.delivery_resolved = True
                         print(f"{Colors.GREEN}Done! ({resolved['city']}, {resolved['state']}, PIN: {self.pincode}){Colors.RESET}")
                         stores_count = len(store_ids)
                         print(f"{Colors.GREEN}✓ Active Quick Commerce Stores: {stores_count} | Polygons: {len(delivery.get('polygon_ids', []))}{Colors.RESET}")
@@ -305,6 +335,7 @@ class JioMartProductFetcher:
             if resolved:
                 self.pincode = detected_pin
                 self.location_info = resolved
+                self.location_resolved = True
                 print(f"\n{Colors.GREEN}Done! ({resolved['city']}, {resolved['state']}, PIN: {self.pincode}){Colors.RESET}")
                 print(f"{Colors.YELLOW}ℹ️  IP-based location may not match your exact address.")
                 print(f"   For precise Quick Commerce store routing, use: --pincode <your_pin>{Colors.RESET}")
@@ -315,7 +346,9 @@ class JioMartProductFetcher:
                 print(f"    Tip: Run with --pincode <your_6_digit_pin> for accurate results.")
                 print(f"    Using default PIN {DEFAULT_PINCODE} (Bengaluru) as fallback.{Colors.RESET}")
                 self.pincode = DEFAULT_PINCODE
-                self.location_info = resolve_jiomart_location(DEFAULT_PINCODE) or {
+                resolved_default = resolve_jiomart_location(DEFAULT_PINCODE)
+                self.location_resolved = resolved_default is not None
+                self.location_info = resolved_default or {
                     "pincode": self.pincode, "latitude": 13.036, "longitude": 77.6226,
                     "city": "BENGALURU", "state": "KARNATAKA", "country": "INDIA"
                 }
@@ -323,12 +356,19 @@ class JioMartProductFetcher:
             print(f"{Colors.CYAN}📍 Resolving specified PIN: {self.pincode}...{Colors.RESET}", end=" ", flush=True)
             resolved = resolve_jiomart_location(self.pincode)
             if not resolved:
+                if self.strict_pincode:
+                    print(f"\n{Colors.YELLOW}⚠️ Could not resolve PIN {self.pincode} with JioMart logistics right now (strict mode; no fallback).{Colors.RESET}")
+                    self.location_resolved = False
+                    self.delivery_resolved = False
+                    self.delivery_info = {"store_ids": [], "polygon_ids": [], "raw": {}}
+                    return
                 print(f"\n{Colors.YELLOW}⚠️ PIN code {self.pincode} not found in JioMart logistics. Falling back to {DEFAULT_PINCODE}.{Colors.RESET}")
                 self.pincode = DEFAULT_PINCODE
                 resolved = resolve_jiomart_location(DEFAULT_PINCODE)
             else:
                 print(f"{Colors.GREEN}Done! ({resolved['city']}, {resolved['state']}){Colors.RESET}")
 
+            self.location_resolved = resolved is not None
             self.location_info = resolved or {
                 "pincode": self.pincode,
                 "latitude": 13.036,
@@ -341,6 +381,7 @@ class JioMartProductFetcher:
         # Resolve delivery stores & polygons
         self.delivery_info = fetch_delivery_promise(self.location_info)
         stores_count = len(self.delivery_info.get("store_ids", []))
+        self.delivery_resolved = stores_count > 0
         print(f"{Colors.GREEN}✓ Active Quick Commerce Stores: {stores_count} | Polygons: {len(self.delivery_info.get('polygon_ids', []))}{Colors.RESET}")
 
     def fetch_products(
@@ -352,6 +393,7 @@ class JioMartProductFetcher:
         max_pages: Optional[int] = None,
         query: Optional[str] = None,
         category: Optional[str] = None,
+        l2_category: Optional[str] = None,
         min_discount: Optional[float] = None,
         max_price: Optional[float] = None,
         min_price: Optional[float] = None,
@@ -359,9 +401,11 @@ class JioMartProductFetcher:
     ) -> Dict[str, Any]:
         """Fetches products with pagination and filters applied."""
         results: List[Dict[str, Any]] = []
+        # Note: JioMart Vertex API currently caps responses at ~12 items/page regardless of page_size.
         page_size = min(50, limit if limit > 0 else 50)
         current_page = page_start
         pages_fetched = 0
+        error_pages = 0
         total_available = 0
         next_cursor = None
 
@@ -403,6 +447,9 @@ class JioMartProductFetcher:
             if category:
                 f_parts.append(f"l1_category:{category}")
 
+            if l2_category:
+                f_parts.append(f"l2_category:{l2_category}")
+
             f_param = ":::".join(f_parts)
 
             params = {
@@ -419,9 +466,10 @@ class JioMartProductFetcher:
             encoded_params = urllib.parse.urlencode(params)
             url = f"{JIOMART_BASE}/ext/vertex/application/api/v1.0/products?{encoded_params}"
 
-            status, res = http_get(url, headers=headers, timeout=10)
+            status, res = http_get(url, headers=headers, timeout=12, retries=1)
 
             if status != 200 or not isinstance(res, dict):
+                error_pages += 1
                 print(f"{Colors.RED}❌ Error fetching page {current_page}: HTTP {status}{Colors.RESET}")
                 break
 
@@ -469,6 +517,8 @@ class JioMartProductFetcher:
         return {
             "total_available": total_available,
             "fetched_count": len(results),
+            "pages_fetched": pages_fetched,
+            "error_pages": error_pages,
             "elapsed_seconds": round(elapsed, 2),
             "products": results
         }

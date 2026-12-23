@@ -34,7 +34,7 @@ A high-performance, ad-free JioMart deal engine and interactive Telegram Bot. It
      - 🎁 **Pooja, Seasonal & General** *(Festive specials, Rakhis, pooja essentials)*
 
 5. **⏩ 10-Page `/more` Pagination & Keyword Search**:
-   - Scans 10 full catalog pages (500 products) per batch.
+   - Scans 10 catalog pages per batch (note: JioMart's Vertex API currently caps responses at ~12 items/page, so each batch evaluates ~120 items).
    - Tap **"⏩ Next 10 Pages"** or type `/more` to advance across pages 11–20, 21–30, etc.
    - Search any keyword in real-time: `/search ghee`, `/search almond`, `/search chopper`.
 
@@ -98,14 +98,19 @@ javascript:(function(){var d=document,s=d.createElement('script');s.src='https:/
 ## 🚀 24/7 Cloud Deployment (Render + cron-job.org)
 
 1. **Deploy on Render**:
-   - Connect your GitHub repository as a **Free Web Service**.
+   - Connect your GitHub repository as a **Free Web Service** (or use the included `render.yaml` Blueprint).
    - Build Command: `pip install -r requirements.txt`
    - Start Command: `python bot.py`
-   - Environment Variables: `TELEGRAM_BOT_TOKEN = <your_token>`
+   - Health Check Path: `/health`
+   - Environment Variables:
+     - `TELEGRAM_BOT_TOKEN = <your_token>`
+     - `SEED_USER_ID = <your_telegram_user_id>` *(recommended on Render Free so restarts never lose your subscription)*
+     - `SEED_PINCODE = <your_6_digit_pincode>` *(e.g. `560045`)*
+     - Optional: `SEED_MIN_DISCOUNT = 60`, `SEED_CITY`, `SEED_STATE`
 
 2. **Keep-Alive with cron-job.org**:
-   - Create a free job on [cron-job.org](https://cron-job.org) that pings your Render URL (e.g. `https://your-app.onrender.com`) every **10 minutes**.
-   - This ensures **zero cold starts** and guarantees the hourly radar broadcast intervals run accurately 24/7.
+   - Create a free job on [cron-job.org](https://cron-job.org) that pings `https://your-app.onrender.com/health` every **10 minutes** (30s timeout).
+   - Using `/health` sends a lean 2-byte `OK` response instead of the full HTML landing page, ensuring **zero cold starts** so hourly radar broadcasts run reliably 24/7.
 
 ---
 

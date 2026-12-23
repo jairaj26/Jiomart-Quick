@@ -41,7 +41,13 @@ except ImportError:
 
 def load_env_file(filepath: str = ".env") -> None:
     """Simple lightweight .env parser to avoid requiring external libraries."""
-    if not os.path.exists(filepath):
+    if not os.path.isabs(filepath) and not os.path.exists(filepath):
+        alt_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), filepath)
+        if os.path.exists(alt_path):
+            filepath = alt_path
+        else:
+            return
+    elif not os.path.exists(filepath):
         return
     try:
         with open(filepath, "r", encoding="utf-8") as f:
@@ -58,16 +64,19 @@ def load_env_file(filepath: str = ".env") -> None:
         print(f"Note: Could not parse .env file: {e}")
 
 
-def escape_html(text: str) -> str:
+def escape_html(text: str, quote: bool = False) -> str:
     """Escapes HTML special characters for Telegram HTML parse mode."""
     if not text:
         return ""
-    return (
+    escaped = (
         str(text)
         .replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
     )
+    if quote:
+        escaped = escaped.replace('"', "&quot;").replace("'", "&#x27;")
+    return escaped
 
 
 def send_telegram_message(
@@ -174,7 +183,7 @@ def format_deal_messages(
 
         # Hyperlink item name directly
         if url:
-            title_line = f"<b>{idx}.</b> <a href=\"{url}\">{title_text}</a>{badge_str}"
+            title_line = f"<b>{idx}.</b> <a href=\"{escape_html(url, quote=True)}\">{title_text}</a>{badge_str}"
         else:
             title_line = f"<b>{idx}.</b> {title_text}{badge_str}"
 
@@ -223,6 +232,7 @@ def broadcast_deals(
     department: str = "groceries",
     min_discount: float = 60.0,
     limit: int = 20,
+    max_pages: int = 15,
     in_stock_only: bool = True,
     dry_run: bool = False
 ) -> bool:
@@ -244,13 +254,14 @@ def broadcast_deals(
         print(f"   Example: python telegram_notifier.py --token <BOT_TOKEN> --chat-id <CHAT_ID>\n")
         return False
 
-    # 1. Fetch products
+    # 1. Fetch products (bounded by max_pages since Vertex API caps at ~12 items/page)
     fetcher = JioMartProductFetcher(pincode=target_pin)
     fetch_pool_size = max(limit * 3, 100)
     result = fetcher.fetch_products(
         department=department,
         sort_on="discount_dsc",
         limit=fetch_pool_size,
+        max_pages=max_pages,
         min_discount=min_discount,
         in_stock_only=in_stock_only
     )
@@ -316,6 +327,7 @@ def main():
     parser.add_argument("--dept", default=os.environ.get("DEPARTMENT", "groceries"), help="Department (default: groceries)")
     parser.add_argument("--min-discount", type=float, default=float(os.environ.get("MIN_DISCOUNT", 60)), help="Minimum discount percentage (default: 60)")
     parser.add_argument("--limit", type=int, default=int(os.environ.get("DEAL_LIMIT", 20)), help="Number of deals to send (default: 20)")
+    parser.add_argument("--max-pages", type=int, default=int(os.environ.get("MAX_PAGES", 15)), help="Max API pages to scan (default: 15)")
     parser.add_argument("--include-oos", action="store_true", help="Include out-of-stock items")
     parser.add_argument("--dry-run", action="store_true", help="Print the Telegram message preview to console without sending")
 
@@ -328,6 +340,7 @@ def main():
         department=args.dept,
         min_discount=args.min_discount,
         limit=args.limit,
+        max_pages=args.max_pages,
         in_stock_only=not args.include_oos,
         dry_run=args.dry_run
     )

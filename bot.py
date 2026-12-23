@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 =============================================================================
-Dynamic Multi-User JioMart Telegram Bot & 5x Daily Deal Engine
+Dynamic Multi-User JioMart Telegram Bot & Hourly Radar Deal Engine
 =============================================================================
 A standalone, interactive Telegram Bot that:
 1. Greets users on /start and dynamically saves their 6-digit delivery PIN.
@@ -14,6 +14,7 @@ A standalone, interactive Telegram Bot that:
 """
 
 import os
+import re
 import sys
 import json
 import time
@@ -22,6 +23,7 @@ import threading
 import urllib.request
 import urllib.parse
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Any, Optional, Tuple
 
 # Ensure UTF-8 output
@@ -48,12 +50,16 @@ from database import (
     add_blocked_keyword,
     remove_blocked_keyword,
     get_blocked_keywords,
+    mark_products_alerted_with_price,
+    prune_scheduler_history,
+    seed_user_from_env,
     is_slot_executed,
     record_slot_execution,
     DEFAULT_BLOCKED_KEYWORDS
 )
 from deal_differ import (
     analyze_and_update_deals,
+    get_current_ist_date,
     group_products_by_category,
     filter_by_category_code,
     CATEGORY_MAP,
@@ -98,36 +104,79 @@ LAST_BROADCAST_TIME: Optional[str] = None
 LAST_BROADCAST_INFO: str = "Pending first interval run"
 
 
+# Bounded worker pool so slow JioMart API scans never block Telegram polling
+FETCH_EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix="jm-fetch")
+
+
+def submit_async(fn: Any, *args: Any, **kwargs: Any) -> None:
+    """Runs a handler in the background executor with safe error logging."""
+    def _runner() -> None:
+        try:
+            fn(*args, **kwargs)
+        except Exception as e:
+            print(f"Async handler error ({getattr(fn, '__name__', 'task')}): {e}")
+
+    FETCH_EXECUTOR.submit(_runner)
+
+
 # --- Telegram API Client ---
 
-def escape_html(text: str) -> str:
+def escape_html(text: str, quote: bool = False) -> str:
     if not text:
         return ""
-    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    escaped = str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    if quote:
+        escaped = escaped.replace('"', "&quot;").replace("'", "&#x27;")
+    return escaped
 
 
-def call_telegram_api(method: str, params: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
-    """Calls Telegram Bot API methods with error logging."""
+def call_telegram_api(
+    method: str,
+    params: Optional[Dict[str, Any]] = None,
+    http_timeout: int = 25
+) -> Optional[Dict[str, Any]]:
+    """Calls Telegram Bot API methods with parsed error bodies and 429 Retry-After backoff."""
     if not BOT_TOKEN:
         return None
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
     data = json.dumps(params or {}).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json", "User-Agent": "JioMartBot/2.0"}
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=25) as response:
-            res_body = response.read().decode("utf-8")
-            return json.loads(res_body)
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="ignore")
-        print(f"Telegram API Error ({method}): HTTP {e.code} - {err_body}")
-        return None
-    except Exception as e:
-        print(f"Telegram API Exception ({method}): {e}")
-        return None
+
+    for attempt in range(2):
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={"Content-Type": "application/json", "User-Agent": "JioMartBot/2.0"}
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=http_timeout) as response:
+                res_body = response.read().decode("utf-8")
+                return json.loads(res_body)
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", errors="ignore")
+            parsed_err: Optional[Dict[str, Any]] = None
+            try:
+                parsed_err = json.loads(err_body)
+            except Exception:
+                parsed_err = None
+
+            if e.code == 429 and attempt == 0:
+                retry_after = 5
+                if isinstance(parsed_err, dict):
+                    ra = parsed_err.get("parameters", {}).get("retry_after")
+                    if isinstance(ra, (int, float)):
+                        retry_after = min(max(int(ra), 1), 30)
+                print(f"Telegram API 429 ({method}): retrying after {retry_after}s")
+                time.sleep(retry_after)
+                continue
+
+            print(f"Telegram API Error ({method}): HTTP {e.code} - {err_body}")
+            if isinstance(parsed_err, dict):
+                return parsed_err
+            return {"ok": False, "error_code": e.code, "description": err_body}
+        except Exception as e:
+            print(f"Telegram API Exception ({method}): {e}")
+            return None
+    return None
 
 
 def answer_callback_query(callback_query_id: str, text: Optional[str] = None) -> None:
@@ -138,35 +187,55 @@ def answer_callback_query(callback_query_id: str, text: Optional[str] = None) ->
     call_telegram_api("answerCallbackQuery", params)
 
 
-def send_message(
+def _chunk_message_text(text: str, max_len: int = 3800) -> List[str]:
+    """Splits a message cleanly on paragraph boundaries, falling back to lines if a block exceeds max_len."""
+    if len(text) <= max_len:
+        return [text]
+
+    chunks: List[str] = []
+    curr = ""
+    for block in text.split("\n\n"):
+        if len(block) > max_len:
+            if curr:
+                chunks.append(curr.rstrip())
+                curr = ""
+            for line in block.split("\n"):
+                candidate_line = f"{curr}\n{line}" if curr else line
+                if len(candidate_line) > max_len:
+                    if curr:
+                        chunks.append(curr.rstrip())
+                        curr = line
+                    else:
+                        chunks.append(line[:max_len].rstrip())
+                        curr = ""
+                else:
+                    curr = candidate_line
+            continue
+
+        candidate = f"{curr}\n\n{block}" if curr else block
+        if len(candidate) > max_len:
+            if curr:
+                chunks.append(curr.rstrip())
+            curr = block
+        else:
+            curr = candidate
+    if curr:
+        chunks.append(curr.rstrip())
+    return chunks
+
+
+def send_message_with_status(
     chat_id: int,
     text: str,
     parse_mode: str = "HTML",
     disable_web_page_preview: bool = True,
     reply_markup: Optional[Dict[str, Any]] = None
-) -> bool:
-    """Sends a Telegram message to a specific chat/user with clean paragraph chunking (splitting only on double newlines) and buttons."""
-    if len(text) <= 3800:
-        chunks = [text]
-    else:
-        chunks = []
-        blocks = text.split("\n\n")
-        curr = ""
-        for block in blocks:
-            candidate = f"{curr}\n\n{block}" if curr else block
-            if len(candidate) > 3800:
-                if curr:
-                    chunks.append(curr.rstrip())
-                    curr = block
-                else:
-                    chunks.append(block.rstrip())
-                    curr = ""
-            else:
-                curr = candidate
-        if curr:
-            chunks.append(curr.rstrip())
-
+) -> Tuple[bool, Optional[int]]:
+    """Sends a Telegram message and returns (success, last_error_code)."""
+    chunks = _chunk_message_text(text, max_len=3800)
     success = True
+    last_error_code: Optional[int] = None
+
     for idx, chunk in enumerate(chunks):
         payload: Dict[str, Any] = {
             "chat_id": chat_id,
@@ -181,7 +250,27 @@ def send_message(
         res = call_telegram_api("sendMessage", payload)
         if not (res and res.get("ok")):
             success = False
-    return success
+            if isinstance(res, dict) and isinstance(res.get("error_code"), int):
+                last_error_code = res["error_code"]
+    return success, last_error_code
+
+
+def send_message(
+    chat_id: int,
+    text: str,
+    parse_mode: str = "HTML",
+    disable_web_page_preview: bool = True,
+    reply_markup: Optional[Dict[str, Any]] = None
+) -> bool:
+    """Sends a Telegram message to a specific chat/user with clean paragraph chunking and buttons."""
+    ok, _ = send_message_with_status(
+        chat_id=chat_id,
+        text=text,
+        parse_mode=parse_mode,
+        disable_web_page_preview=disable_web_page_preview,
+        reply_markup=reply_markup
+    )
+    return ok
 
 
 # --- Interactive Keyboards ---
@@ -221,14 +310,19 @@ def get_categories_inline_keyboard() -> Dict[str, Any]:
 # --- Keyword Filtering & Clean Deal Formatting Helpers ---
 
 def filter_blocked_products(products: List[Dict[str, Any]], blocked_keywords: List[str]) -> List[Dict[str, Any]]:
-    """Filters out any product containing any blocked keyword in name or brand."""
+    """Filters out any product matching any blocked keyword on word boundaries in name or brand."""
     if not blocked_keywords:
+        return products
+    patterns = [
+        re.compile(rf"\b{re.escape(kw.strip())}\b", re.IGNORECASE)
+        for kw in blocked_keywords if kw and kw.strip()
+    ]
+    if not patterns:
         return products
     clean = []
     for p in products:
-        name = (p.get("name") or "").lower()
-        brand = (p.get("brand") or "").lower()
-        if any(kw in name or kw in brand for kw in blocked_keywords):
+        text = f"{p.get('name') or ''} {p.get('brand') or ''}"
+        if any(rx.search(text) for rx in patterns):
             continue
         clean.append(p)
     return clean
@@ -273,9 +367,9 @@ def format_deals_list(
         url = p.get("url", "")
         diff_tag = p.get("diff_tag")
 
-        tag_str = f" <i>[{diff_tag}]</i>" if (include_diff_tag and diff_tag) else ""
+        tag_str = f" <i>[{escape_html(diff_tag)}]</i>" if (include_diff_tag and diff_tag) else ""
         title_line = f"<b>{item_idx}.</b> {title_text}{tag_str}"
-        link_str = f" | <a href=\"{url}\">Click here</a>" if url else ""
+        link_str = f" | <a href=\"{escape_html(url, quote=True)}\">Click here</a>" if url else ""
         price_line = f"   💰 <b>₹{price:,.2f}</b> <s>₹{mrp:,.2f}</s> (<b>{disc:.0f}% OFF</b>){link_str}"
 
         msg += f"{title_line}\n{price_line}\n\n"
@@ -352,21 +446,37 @@ def handle_set_pincode(user_id: int, pincode_str: str) -> None:
 
 
 # In-memory fetcher cache with TTL and thread-safe lock
-FETCHER_CACHE: Dict[str, Tuple[float, JioMartProductFetcher]] = {}
+FETCHER_CACHE: Dict[str, Tuple[float, float, JioMartProductFetcher]] = {}
 FETCHER_CACHE_LOCK = threading.Lock()
-FETCHER_CACHE_TTL = 6 * 3600  # 6 hours
+FETCHER_CACHE_TTL = 6 * 3600       # 6 hours for healthy resolved fetchers
+FETCHER_SHORT_TTL = 5 * 60         # 5 minutes if delivery-promise returned no QC stores
+FETCHER_CACHE_MAX_SIZE = 50
 
 def get_cached_fetcher(pincode: str) -> JioMartProductFetcher:
-    """Returns a cached JioMartProductFetcher instance to avoid re-resolving logistics."""
+    """Returns a cached JioMartProductFetcher without silently falling back on failed PIN resolution."""
     now = time.time()
     with FETCHER_CACHE_LOCK:
+        # Purge expired entries to keep memory bounded
+        expired_keys = [k for k, (ts, ttl, _) in FETCHER_CACHE.items() if now - ts >= ttl]
+        for k in expired_keys:
+            FETCHER_CACHE.pop(k, None)
+
         if pincode in FETCHER_CACHE:
-            ts, fetcher = FETCHER_CACHE[pincode]
-            if now - ts < FETCHER_CACHE_TTL:
-                return fetcher
-        fetcher = JioMartProductFetcher(pincode=pincode)
-        FETCHER_CACHE[pincode] = (now, fetcher)
-        return fetcher
+            _, _, fetcher = FETCHER_CACHE[pincode]
+            return fetcher
+
+    # Resolve outside the lock so other PINs aren't blocked by network I/O
+    fetcher = JioMartProductFetcher(pincode=pincode, strict_pincode=True)
+    if not fetcher.location_resolved:
+        raise RuntimeError(f"Could not resolve PIN {pincode} with JioMart logistics.")
+
+    ttl = FETCHER_CACHE_TTL if fetcher.delivery_resolved else FETCHER_SHORT_TTL
+    with FETCHER_CACHE_LOCK:
+        if len(FETCHER_CACHE) >= FETCHER_CACHE_MAX_SIZE:
+            oldest_key = min(FETCHER_CACHE.items(), key=lambda item: item[1][0])[0]
+            FETCHER_CACHE.pop(oldest_key, None)
+        FETCHER_CACHE[pincode] = (time.time(), ttl, fetcher)
+    return fetcher
 
 
 def send_chat_action(chat_id: int, action: str = "typing") -> None:
@@ -420,7 +530,15 @@ def handle_fetch_deals(
     elif category_code in ["cat_atta", "cat_snacks"]:
         effective_min_discount = min(user_min_discount, 20.0)
 
-    fetcher = get_cached_fetcher(pincode)
+    try:
+        fetcher = get_cached_fetcher(pincode)
+    except RuntimeError:
+        send_message(
+            user_id,
+            f"⚠️ Could not reach JioMart logistics for PIN <code>{escape_html(pincode)}</code> right now. Please try again in a moment."
+        )
+        return
+
     result = fetcher.fetch_products(
         department=department,
         sort_on="discount_dsc",
@@ -433,7 +551,30 @@ def handle_fetch_deals(
         in_stock_only=True
     )
 
-    all_products = result.get("products", [])
+    all_products = list(result.get("products", []))
+    error_pages = result.get("error_pages", 0)
+
+    # Dry Fruits live under cooking-essentials/dry-fruits-nuts, so include them for cat_snacks
+    if category_code == "cat_snacks" and not api_query:
+        df_result = fetcher.fetch_products(
+            department="groceries",
+            sort_on="discount_dsc",
+            limit=200,
+            page_start=page_start,
+            max_pages=5,
+            l2_category="dry-fruits-nuts",
+            min_discount=effective_min_discount,
+            in_stock_only=True
+        )
+        error_pages += df_result.get("error_pages", 0)
+        seen_uids = {str(p.get("uid") or p.get("url") or p.get("name")) for p in all_products}
+        for dp in df_result.get("products", []):
+            d_uid = str(dp.get("uid") or dp.get("url") or dp.get("name"))
+            if d_uid not in seen_uids:
+                seen_uids.add(d_uid)
+                all_products.append(dp)
+        all_products.sort(key=lambda x: float(x.get("discount_pct", 0.0)), reverse=True)
+
     city = fetcher.location_info.get("city", "Bengaluru")
 
     # Analyze & update database history with hybrid 7-day cooldown (commit_alerts=False for on-demand user browsing)
@@ -452,17 +593,21 @@ def handle_fetch_deals(
     products = filter_blocked_products(products, blocked_kws)
 
     cat_title = CATEGORY_MAP.get(category_code, "Top Deals")
-    page_range_str = f"Pages {page_start}–{page_start + 9}" if page_start > 1 else "Top Deals"
 
     if query:
-        header_title = f"Search: '{escape_html(query)}'"
+        header_title = f"Search: '{query}'"
         header_sub = f"Location: {city}"
     else:
         header_title = f"{cat_title}"
         disc_label = f" (≥{effective_min_discount:.0f}% OFF)" if effective_min_discount else ""
         header_sub = f"Location: {city}{disc_label}"
 
-    if not products:
+    if not products and error_pages > 0 and not all_products:
+        msg = (
+            f"⚠️ <b>JioMart API Temporarily Unavailable</b>\n\n"
+            f"Could not fetch deals for PIN <code>{escape_html(pincode)}</code> right now. Please try again in a moment."
+        )
+    elif not products:
         msg = (
             f"🛒 <b>No Matching Deals Found</b>\n\n"
             f"No deals in <b>{escape_html(cat_title)}</b> currently match your criteria.\n"
@@ -691,6 +836,11 @@ def process_telegram_update(update: Dict[str, Any]) -> None:
         user_id = callback_query.get("from", {}).get("id")
         data = callback_query.get("data", "")
 
+        if not user_id:
+            if cb_id:
+                answer_callback_query(cb_id)
+            return
+
         # Show instant toast feedback so button stops loading immediately
         if data == "action_more":
             feedback_text = "⏩ Loading next 10 pages..."
@@ -702,9 +852,9 @@ def process_telegram_update(update: Dict[str, Any]) -> None:
         send_chat_action(user_id, "typing")
 
         if data == "action_more":
-            handle_more_deals(user_id)
+            submit_async(handle_more_deals, user_id)
         elif data.startswith("cat_"):
-            handle_fetch_deals(user_id, category_code=data, page_start=1)
+            submit_async(handle_fetch_deals, user_id, category_code=data, page_start=1)
         return
 
     # 2. Handle Text Messages
@@ -739,55 +889,55 @@ def process_telegram_update(update: Dict[str, Any]) -> None:
 
     # Check for direct 6-digit PIN input
     if len(text) == 6 and text.isdigit():
-        handle_set_pincode(user_id, text)
+        submit_async(handle_set_pincode, user_id, text)
         return
 
-    # Command parsing
+    # Command parsing (strip @botname suffix for group chats)
     parts = text.split()
-    cmd = parts[0].lower()
+    cmd = parts[0].lower().split("@", 1)[0]
 
     if cmd == "/start":
         handle_start(user_id, username, first_name)
     elif cmd == "/pincode" and len(parts) > 1:
-        handle_set_pincode(user_id, parts[1])
+        submit_async(handle_set_pincode, user_id, parts[1])
     elif cmd == "/pincode":
         send_message(user_id, "📍 Please specify your 6-digit PIN code. Example: <code>/pincode 560045</code>")
     elif cmd == "/deals" and len(parts) > 1:
         # Check if second argument is a PIN code or category
         arg = parts[1].strip()
         if len(arg) == 6 and arg.isdigit():
-            handle_fetch_deals(user_id, target_pincode=arg, category_code="cat_all", page_start=1)
+            submit_async(handle_fetch_deals, user_id, target_pincode=arg, category_code="cat_all", page_start=1)
         elif arg.lower() in ["atta", "rice", "oil", "staples"]:
-            handle_fetch_deals(user_id, category_code="cat_atta", page_start=1)
+            submit_async(handle_fetch_deals, user_id, category_code="cat_atta", page_start=1)
         elif arg.lower() in ["snacks", "dryfruits", "dairy"]:
-            handle_fetch_deals(user_id, category_code="cat_snacks", page_start=1)
+            submit_async(handle_fetch_deals, user_id, category_code="cat_snacks", page_start=1)
         elif arg.lower() in ["kitchen", "home", "cleaning"]:
-            handle_fetch_deals(user_id, category_code="cat_kitchen", page_start=1)
+            submit_async(handle_fetch_deals, user_id, category_code="cat_kitchen", page_start=1)
         elif arg.lower() in ["beauty", "personal", "care"]:
-            handle_fetch_deals(user_id, category_code="cat_personal", page_start=1)
+            submit_async(handle_fetch_deals, user_id, category_code="cat_personal", page_start=1)
         elif arg.lower() in ["electronics", "gadgets"]:
-            handle_fetch_deals(user_id, category_code="cat_electronics", page_start=1)
+            submit_async(handle_fetch_deals, user_id, category_code="cat_electronics", page_start=1)
         else:
-            handle_fetch_deals(user_id, query=" ".join(parts[1:]), page_start=1)
+            submit_async(handle_fetch_deals, user_id, query=" ".join(parts[1:]), page_start=1)
     elif cmd == "/deals":
-        handle_fetch_deals(user_id, category_code="cat_all", page_start=1)
+        submit_async(handle_fetch_deals, user_id, category_code="cat_all", page_start=1)
     elif cmd == "/more":
-        handle_more_deals(user_id)
+        submit_async(handle_more_deals, user_id)
     elif cmd in ["/atta", "/rice", "/oil", "/staples"]:
-        handle_fetch_deals(user_id, category_code="cat_atta", page_start=1)
+        submit_async(handle_fetch_deals, user_id, category_code="cat_atta", page_start=1)
     elif cmd in ["/snacks", "/dryfruits"]:
-        handle_fetch_deals(user_id, category_code="cat_snacks", page_start=1)
+        submit_async(handle_fetch_deals, user_id, category_code="cat_snacks", page_start=1)
     elif cmd in ["/kitchen", "/home", "/cleaning"]:
-        handle_fetch_deals(user_id, category_code="cat_kitchen", page_start=1)
+        submit_async(handle_fetch_deals, user_id, category_code="cat_kitchen", page_start=1)
     elif cmd in ["/beauty", "/personal", "/personalcare"]:
-        handle_fetch_deals(user_id, category_code="cat_personal", page_start=1)
+        submit_async(handle_fetch_deals, user_id, category_code="cat_personal", page_start=1)
     elif cmd in ["/electronics", "/gadgets"]:
-        handle_fetch_deals(user_id, category_code="cat_electronics", page_start=1)
+        submit_async(handle_fetch_deals, user_id, category_code="cat_electronics", page_start=1)
     elif cmd in ["/categories", "/cat"]:
         send_message(user_id, "📂 <b>Select a Category below:</b>", reply_markup=get_categories_inline_keyboard())
     elif cmd == "/search" and len(parts) > 1:
         query_str = " ".join(parts[1:])
-        handle_fetch_deals(user_id, query=query_str, page_start=1)
+        submit_async(handle_fetch_deals, user_id, query=query_str, page_start=1)
     elif cmd == "/search":
         send_message(user_id, "🔍 Please specify a keyword to search. Example: <code>/search dry fruits</code> or <code>/search atta</code>")
     elif cmd == "/mindiscount" and len(parts) > 1:
@@ -860,6 +1010,7 @@ def run_scheduled_broadcast(is_master_digest: bool = False, slot_key: Optional[s
     print(f"[{ist_now.strftime('%I:%M:%S %p IST')}] Subscribed Pincodes: {pincodes}")
 
     total_broadcast_sent = 0
+    today_ist = get_current_ist_date()
     for pin in pincodes:
         users = get_users_by_pincode(pin)
         if not users:
@@ -867,33 +1018,42 @@ def run_scheduled_broadcast(is_master_digest: bool = False, slot_key: Optional[s
 
         try:
             fetcher = get_cached_fetcher(pin)
+            min_user_disc_floor = min(float(u.get("min_discount") or 60.0) for u in users)
             result = fetcher.fetch_products(
                 department="groceries",
                 sort_on="discount_dsc",
                 limit=500,
                 page_start=1,
                 max_pages=10,
-                min_discount=50.0,
+                min_discount=min_user_disc_floor,
                 in_stock_only=True
             )
             products = result.get("products", [])
             city = fetcher.location_info.get("city", "Your City")
 
-            # Run diff against historical records with hybrid 7-day cooldown (commit_alerts=True for scheduled run)
-            changed_deals, stale_deals = analyze_and_update_deals(
-                products, pin, is_master_digest=is_master_digest, commit_alerts=True, user_min_discount=50.0
+            # Evaluate deals without prematurely stamping last_alert_date; only delivered deals are stamped below.
+            evaluated_deals, _ = analyze_and_update_deals(
+                products,
+                pin,
+                is_master_digest=is_master_digest,
+                commit_alerts=False,
+                user_min_discount=min_user_disc_floor
             )
+            changed_deals = [d for d in evaluated_deals if d.get("diff_type") != DiffType.STALE]
+            stale_deals = [d for d in evaluated_deals if d.get("diff_type") == DiffType.STALE]
             print(f"[{ist_now.strftime('%I:%M:%S %p IST')}] PIN {pin}: {len(products)} total items | {len(changed_deals)} active deals | {len(stale_deals)} stale items.")
 
+            sent_alerts: Dict[str, float] = {}
             # Broadcast to each user matching their min_discount threshold
             for u in users:
-                user_min_disc = u.get("min_discount", 60.0)
+                user_min_disc = float(u.get("min_discount") or 60.0)
+                user_limit = int(u.get("deal_limit") or 20)
                 # Only broadcast deals that are genuinely new, price-dropped, or weekly refreshed
                 user_deals = [d for d in changed_deals if d.get("discount_pct", 0) >= user_min_disc]
 
                 # Filter out user's blocked keywords (e.g. custom blocked keywords)
                 user_blocked_kws = get_blocked_keywords(u["user_id"])
-                clean_user_deals = filter_blocked_products(user_deals, user_blocked_kws)[:20]
+                clean_user_deals = filter_blocked_products(user_deals, user_blocked_kws)[:user_limit]
 
                 if not clean_user_deals:
                     print(f"[{ist_now.strftime('%I:%M:%S %p IST')}] PIN {pin}: 0 changed deals for User ID {u['user_id']}. Skipping to avoid sending repeated unchanged items.")
@@ -916,13 +1076,25 @@ def run_scheduled_broadcast(is_master_digest: bool = False, slot_key: Optional[s
                     header_subtitle=header_sub,
                     include_diff_tag=include_diff_tag
                 )
-                send_message(
+                ok, err_code = send_message_with_status(
                     u["user_id"],
                     msg,
                     reply_markup=get_more_inline_keyboard()
                 )
-                total_broadcast_sent += len(clean_user_deals)
-                print(f"[{ist_now.strftime('%I:%M:%S %p IST')}] ✓ Sent {len(clean_user_deals)} deals to User ID: {u['user_id']} ({u.get('first_name', 'User')})")
+                if ok:
+                    for d in clean_user_deals:
+                        d_uid = str(d.get("uid") or d.get("url") or d.get("name"))
+                        sent_alerts[d_uid] = float(d.get("effective_price", 0.0))
+                    total_broadcast_sent += len(clean_user_deals)
+                    print(f"[{ist_now.strftime('%I:%M:%S %p IST')}] ✓ Sent {len(clean_user_deals)} deals to User ID: {u['user_id']} ({u.get('first_name', 'User')})")
+                elif err_code == 403:
+                    toggle_user_active(u["user_id"], False)
+                    print(f"[{ist_now.strftime('%I:%M:%S %p IST')}] ⏸️ Paused User ID {u['user_id']} (HTTP 403: bot blocked or chat unavailable).")
+                else:
+                    print(f"[{ist_now.strftime('%I:%M:%S %p IST')}] ✗ Failed sending deals to User ID {u['user_id']} (error_code={err_code}).")
+
+            if sent_alerts:
+                mark_products_alerted_with_price(list(sent_alerts.items()), pin, today_ist)
 
         except Exception as e:
             print(f"[{ist_now.strftime('%I:%M:%S %p IST')}] Error processing scheduled deals for PIN {pin}: {e}")
@@ -930,10 +1102,14 @@ def run_scheduled_broadcast(is_master_digest: bool = False, slot_key: Optional[s
     if total_broadcast_sent > 0:
         LAST_BROADCAST_INFO = f"Broadcasted {total_broadcast_sent} deals ({digest_type_str})"
     else:
-        LAST_BROADCAST_INFO = f"Catalog evaluated: 0 deals matching threshold"
+        LAST_BROADCAST_INFO = "Catalog evaluated: 0 deals matching threshold"
 
     if slot_key:
         record_slot_execution(slot_key, deals_sent=total_broadcast_sent, info=LAST_BROADCAST_INFO)
+    try:
+        prune_scheduler_history(keep_days=30)
+    except Exception:
+        pass
 
     # Force garbage collection after scan cycle to release memory back to OS
     try:
@@ -945,7 +1121,7 @@ def run_scheduled_broadcast(is_master_digest: bool = False, slot_key: Optional[s
 
 def scheduler_worker() -> None:
     """
-    Robust scheduler with persistent SQLite slot tracking and 45-minute recovery window.
+    Robust scheduler with persistent SQLite slot tracking and 40-minute recovery window.
     Guarantees intervals are NEVER missed even if Render container boots late or sleeps.
     """
     while True:
@@ -1002,16 +1178,21 @@ def start_health_server() -> None:
         class HealthHandler(BaseHTTPRequestHandler):
             def do_GET(self):
                 global LAST_CRON_PING_TIME, TOTAL_CRON_PINGS
-                TOTAL_CRON_PINGS += 1
                 utc_now = datetime.datetime.now(datetime.timezone.utc)
                 ist_now = utc_now + datetime.timedelta(hours=5, minutes=30)
-                LAST_CRON_PING_TIME = ist_now.strftime("%d %b, %I:%M:%S %p IST")
 
-                # If root path requested by browser, serve cached bookmarklet page; else return lean "OK"
                 clean_path = self.path.split("?")[0].rstrip("/")
+                status_code = 200
+                count_ping = False
+
                 if clean_path in ["", "/index.html"]:
                     body = html_bytes
                     content_type = "text/html; charset=utf-8"
+                    count_ping = True
+                elif clean_path in ["/health", "/ping"]:
+                    body = b"OK"
+                    content_type = "text/plain; charset=utf-8"
+                    count_ping = True
                 elif clean_path in ["/jiomart_deals.js", "/bookmarklet/jiomart_deals.js"]:
                     body = b""
                     if os.path.exists(js_path):
@@ -1021,21 +1202,31 @@ def start_health_server() -> None:
                         except Exception:
                             body = b"console.error('jiomart_deals.js not readable');"
                     content_type = "application/javascript; charset=utf-8"
+                elif clean_path == "/favicon.ico":
+                    body = b""
+                    content_type = "image/x-icon"
+                    status_code = 404
                 else:
                     body = b"OK"
                     content_type = "text/plain; charset=utf-8"
 
-                self.send_response(200)
+                if count_ping:
+                    TOTAL_CRON_PINGS += 1
+                    LAST_CRON_PING_TIME = ist_now.strftime("%d %b, %I:%M:%S %p IST")
+
+                self.send_response(status_code)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Connection", "close")
                 self.end_headers()
                 try:
-                    self.wfile.write(body)
-                    self.wfile.flush()
+                    if body:
+                        self.wfile.write(body)
+                        self.wfile.flush()
                 except Exception:
                     pass
-                print(f"[{ist_now.strftime('%I:%M:%S %p IST')}] 🌐 Ping #{TOTAL_CRON_PINGS} received (200 OK)")
+                if count_ping:
+                    print(f"[{ist_now.strftime('%I:%M:%S %p IST')}] 🌐 Ping #{TOTAL_CRON_PINGS} received ({clean_path or '/'}, {status_code})")
 
             def do_HEAD(self):
                 body = b"OK"
@@ -1067,6 +1258,9 @@ def start_polling() -> None:
         sys.exit(1)
 
     init_db()
+    seeded = seed_user_from_env(resolve_location_fn=resolve_jiomart_location)
+    if seeded:
+        print(f"{Colors.GREEN}✓ Ensured seeded user ID {seeded.get('user_id')} (PIN: {seeded.get('pincode')}).{Colors.RESET}")
     print(f"\n{Colors.GREEN}===================================================={Colors.RESET}")
     print(f"{Colors.GREEN}🤖 JioMart Deals Hunter Bot is Online!{Colors.RESET}")
     print(f"⏰ Scheduler Active (Hourly Radar: 2 mins past every hour IST)")
@@ -1087,11 +1281,19 @@ def start_polling() -> None:
     offset = 0
     while True:
         try:
-            res = call_telegram_api("getUpdates", {"offset": offset, "timeout": 20})
+            res = call_telegram_api("getUpdates", {"offset": offset, "timeout": 20}, http_timeout=35)
             if res and res.get("ok"):
                 for update in res.get("result", []):
-                    offset = update["update_id"] + 1
-                    process_telegram_update(update)
+                    try:
+                        process_telegram_update(update)
+                    except Exception as upd_err:
+                        print(f"Update handler error (update_id={update.get('update_id')}): {upd_err}")
+                    finally:
+                        offset = max(offset, update["update_id"] + 1)
+            elif isinstance(res, dict) and res.get("error_code") == 409:
+                print("⚠️ Telegram 409 Conflict: another bot instance is polling getUpdates. Retrying in 5s...")
+                time.sleep(5)
+                continue
             time.sleep(0.5)
         except Exception as e:
             print(f"Polling loop error: {e}")
