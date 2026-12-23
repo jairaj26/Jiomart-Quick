@@ -210,10 +210,13 @@ def resolve_jiomart_location(pincode: str) -> Optional[Dict[str, Any]]:
     url = f"{JIOMART_BASE}/api/service/application/logistics/v1.0/pincode/{pincode}"
     headers = {
         "accept": "application/json, text/plain, */*",
+        "accept-language": "en-IN,en;q=0.9",
         "authorization": AUTH_BEARER,
+        "origin": JIOMART_BASE,
+        "referer": f"{JIOMART_BASE}/",
         "x-currency-code": "INR"
     }
-    status, res = http_get(url, headers=headers, timeout=6)
+    status, res = http_get(url, headers=headers, timeout=12, retries=1)
     if status == 200 and isinstance(res, dict) and res.get("data"):
         data = res["data"][0]
         coords = data.get("lat_long", {}).get("coordinates", [77.6226, 13.036])
@@ -238,6 +241,8 @@ def resolve_jiomart_location(pincode: str) -> Optional[Dict[str, Any]]:
             "country": country,
             "raw": data
         }
+    snippet = str(res)[:220].replace("\n", " ")
+    print(f"\n{Colors.RED}❌ Logistics pincode {pincode} failed: HTTP {status} - {snippet}{Colors.RESET}")
     return None
 
 
@@ -246,7 +251,10 @@ def fetch_delivery_promise(loc_info: Dict[str, Any]) -> Dict[str, Any]:
     url = f"{JIOMART_BASE}/api/service/application/logistics/v1.0/delivery-promise"
     headers = {
         "accept": "application/json, text/plain, */*",
+        "accept-language": "en-IN,en;q=0.9",
         "authorization": AUTH_BEARER,
+        "origin": JIOMART_BASE,
+        "referer": f"{JIOMART_BASE}/",
         "x-currency-code": "INR",
         "x-geolocation": json.dumps({
             "latitude": str(loc_info["latitude"]),
@@ -260,7 +268,7 @@ def fetch_delivery_promise(loc_info: Dict[str, Any]) -> Dict[str, Any]:
             "state": loc_info.get("state", "KARNATAKA")
         })
     }
-    status, res = http_get(url, headers=headers, timeout=6)
+    status, res = http_get(url, headers=headers, timeout=12, retries=1)
     store_ids = []
     polygon_ids = []
     if status == 200 and isinstance(res, dict):
@@ -270,6 +278,9 @@ def fetch_delivery_promise(loc_info: Dict[str, Any]) -> Dict[str, Any]:
                 poly = jp.get("meta", {}).get("polygon_id")
                 if poly and poly not in polygon_ids:
                     polygon_ids.append(poly)
+    else:
+        snippet = str(res)[:220].replace("\n", " ")
+        print(f"{Colors.RED}❌ Delivery-promise failed: HTTP {status} - {snippet}{Colors.RESET}")
     return {
         "store_ids": store_ids,
         "polygon_ids": polygon_ids,
@@ -414,7 +425,10 @@ class JioMartProductFetcher:
 
         headers = {
             "accept": "application/json, text/plain, */*",
+            "accept-language": "en-IN,en;q=0.9",
             "authorization": AUTH_BEARER,
+            "origin": JIOMART_BASE,
+            "referer": f"{JIOMART_BASE}/",
             "x-currency-code": "INR",
             "x-geolocation": json.dumps({
                 "latitude": str(self.location_info["latitude"]),
