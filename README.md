@@ -77,12 +77,12 @@ A lightweight browser bookmarklet that runs directly on [jiomart.com](https://ww
 - **🛡️ Smart Filter Toggle**: One-click chip in controls to toggle raw vs. smart-filtered results.
 - **Discount Threshold Chips**: Configurable `[50%, 60%, 70%, 75%, 80%, 85%]` chips (default 60%).
 - **Non-Destructive Live Search**: Search input never loses focus or selection during keystrokes.
-- **⏩ Load Next 5 Pages**: Seamless in-drawer pagination beyond page 3.
+- **⏩ Load Next 5 Pages**: Seamless in-drawer pagination beyond page 6 (with UID deduplication and API error reporting).
 - **Auto-Location Detection**: Reads location from JioMart's `app_location_details` cookie, localStorage, or header DOM.
 
 ### Desktop Installation (Chrome / Edge / Firefox / Safari / Brave)
 1. Open [`index.html`](index.html) or visit the hosted landing page.
-2. Drag and drop the **⚡ JioMart 70%+ Deals** button into your browser's Bookmarks Bar (`Ctrl + Shift + B` / `Cmd + Shift + B`).
+2. Drag and drop the **⚡ JioMart 60%+ Deals** button into your browser's Bookmarks Bar (`Ctrl + Shift + B` / `Cmd + Shift + B`).
 3. Go to [jiomart.com](https://www.jiomart.com) and click the bookmark anytime!
 
 ### Mobile Installation (iOS Safari & Android Chrome)
@@ -95,7 +95,19 @@ javascript:(function(){var d=document,s=d.createElement('script');s.src='https:/
 
 ---
 
-## 🚀 24/7 Cloud Deployment (Render + cron-job.org)
+## 🖥️ Recommended: Scheduled Laptop Run (India IP)
+
+JioMart sits behind Akamai and returns `HTTP 403 Access Denied` to non-India cloud datacenter IPs (such as Render Free). Running `telegram_notifier.py` from your laptop in India avoids Akamai blocks with zero hosting cost:
+
+```powershell
+python telegram_notifier.py --dedup --log-file notifier.log
+```
+
+Set `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and `JIOMART_PINCODE` in `.env`, then schedule it via **Windows Task Scheduler** (use `pythonw.exe` for silent background runs).
+
+## 🚀 Cloud Deployment (Render + cron-job.org — Note: Akamai 403)
+
+> Note: Render Free's non-India datacenter IPs are blocked (`HTTP 403 Access Denied`) by JioMart's Akamai WAF. Use a laptop schedule or an India-allowed IP instead.
 
 1. **Deploy on Render**:
    - Connect your GitHub repository as a **Free Web Service** (or use the included `render.yaml` Blueprint).

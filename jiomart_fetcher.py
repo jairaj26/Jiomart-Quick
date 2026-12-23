@@ -205,8 +205,12 @@ def detect_location_from_ip() -> Dict[str, Any]:
     }
 
 
+LAST_LOCATION_ERROR: str = ""
+
+
 def resolve_jiomart_location(pincode: str) -> Optional[Dict[str, Any]]:
     """Resolves pincode coordinates, city, and state using JioMart logistics API."""
+    global LAST_LOCATION_ERROR
     url = f"{JIOMART_BASE}/api/service/application/logistics/v1.0/pincode/{pincode}"
     headers = {
         "accept": "application/json, text/plain, */*",
@@ -218,6 +222,7 @@ def resolve_jiomart_location(pincode: str) -> Optional[Dict[str, Any]]:
     }
     status, res = http_get(url, headers=headers, timeout=12, retries=1)
     if status == 200 and isinstance(res, dict) and res.get("data"):
+        LAST_LOCATION_ERROR = ""
         data = res["data"][0]
         coords = data.get("lat_long", {}).get("coordinates", [77.6226, 13.036])
         lon, lat = coords[0], coords[1]
@@ -242,7 +247,8 @@ def resolve_jiomart_location(pincode: str) -> Optional[Dict[str, Any]]:
             "raw": data
         }
     snippet = str(res)[:220].replace("\n", " ")
-    print(f"\n{Colors.RED}❌ Logistics pincode {pincode} failed: HTTP {status} - {snippet}{Colors.RESET}")
+    LAST_LOCATION_ERROR = f"HTTP {status} - {snippet}"
+    print(f"\n{Colors.RED}❌ Logistics pincode {pincode} failed: {LAST_LOCATION_ERROR}{Colors.RESET}", flush=True)
     return None
 
 
@@ -295,6 +301,7 @@ class JioMartProductFetcher:
         self.strict_pincode = strict_pincode
         self.location_resolved: bool = False
         self.delivery_resolved: bool = False
+        self.location_error: str = ""
         self.location_info: Dict[str, Any] = {}
         self.delivery_info: Dict[str, Any] = {}
         self._init_location()
@@ -368,7 +375,8 @@ class JioMartProductFetcher:
             resolved = resolve_jiomart_location(self.pincode)
             if not resolved:
                 if self.strict_pincode:
-                    print(f"\n{Colors.YELLOW}⚠️ Could not resolve PIN {self.pincode} with JioMart logistics right now (strict mode; no fallback).{Colors.RESET}")
+                    self.location_error = LAST_LOCATION_ERROR
+                    print(f"\n{Colors.YELLOW}⚠️ Could not resolve PIN {self.pincode} with JioMart logistics right now (strict mode; no fallback).{Colors.RESET}", flush=True)
                     self.location_resolved = False
                     self.delivery_resolved = False
                     self.delivery_info = {"store_ids": [], "polygon_ids": [], "raw": {}}

@@ -56,8 +56,8 @@
 
   const RULE_A_KEYWORDS = [
     "pooja", "puja", "rakhi", "toran", "shubh labh", "diya", "agarbatti",
-    "dhoop", "camphor", "kapoor", "dani", "aarti", "chowki", "thali",
-    "kumkum", "kum kum", "haldi", "roli", "chawal", "kalash", "shringar",
+    "dhoop", "camphor", "kapoor", "dani", "aarti", "chowki",
+    "kumkum", "kum kum", "roli", "kalash", "shringar",
     "laddu gopal", "assan", "aasan", "idol", "murti", "statue", "rangoli",
     "bandhanwar", "mala", "havan", "incense", "decorative", "showpiece",
     "wall hanging", "shagun",
@@ -131,7 +131,7 @@
     if (!isRuleA) {
       isRuleA = RULE_A_BRAND_REGEXES.some(rx => rx.test(name));
     }
-    if (!isRuleA) {
+    if (!isRuleA && !isPriorityBrand(brand)) {
       isRuleA = RULE_A_REGEXES.some(rx => rx.test(searchText));
     }
     if (isRuleA) {
@@ -229,22 +229,48 @@
     {
       id: 'electronics',
       name: '🎧 Electronics',
-      l1Slugs: ['electronics', 'gadgets'],
+      l1Slugs: [
+        'electronics', 'gadgets', 'mobiles-tablets', 'home-appliances', 'cameras',
+        'computers-tablets', 'audio', 'personal-care-appliances', 'smart-devices',
+        'office-devices', 'gaming', 'tv-video-appliances', 'large-appliances',
+        'wearables-smart-tech-l1', 'tv-home-entertainment', 'audio-smart-home-l1'
+      ],
+      l2Slugs: [
+        'audio', 'small-appliances', 'electronics', 'smart-watches',
+        'headphones-and-earbuds-l2', 'television-accessories-l2'
+      ],
       keywords: [
-        'mobile', 'audio', 'smart watch', 'appliance', 'appliances', 'electronic',
+        'mobile', 'audio', 'smart watch', 'smartwatch', 'smartwatches', 'watches',
+        'wearable', 'wearables', 'appliance', 'appliances', 'electronic',
         'electronics', 'headphone', 'headphones', 'earphone', 'earphones', 'tws',
-        'speaker', 'speakers', 'cable', 'charger', 'trimmer', 'kettle', 'iron',
-        'watch', 'power bank', 'gadget', 'bluetooth', 'adapter'
+        'earbuds', 'buds', 'neckband', 'speaker', 'speakers', 'cable', 'charger',
+        'charging', 'type-c', 'usb', 'trimmer', 'kettle', 'iron', 'watch',
+        'power bank', 'gadget', 'bluetooth', 'adapter'
       ]
     },
     {
       id: 'pooja',
       name: '🎁 Pooja & Festive',
       l1Slugs: ['school-office-stationery'],
+      l2Slugs: [
+        'pooja-needs', 'decor-gifting', 'party-accessories', 'notebooks-paper-products',
+        'writing-instruments-accessories', 'school-supplies', 'office-supplies',
+        'art-craft-hobby', 'bags-travel-luggage', 'games-toys-activities-l2l'
+      ],
+      l3Slugs: [
+        'seasonal-decorations', 'agarbatti-dhoop-stick', 'pooja-accessories',
+        'camphor-wicks-l3', 'lamp-and-lamp-oil', 'diya-candles-and-match-box',
+        'party-decorations', 'party-accessories-l3'
+      ],
       keywords: [
         'rakhi', 'pooja', 'puja', 'toran', 'shubh labh', 'agarbatti', 'dhoop',
         'diya', 'camphor', 'havan', 'festival', 'festive', 'stationery', 'notebook',
-        'luggage', 'backpack', 'toy', 'candles', 'matchbox'
+        'luggage', 'backpack', 'toy', 'candles', 'matchbox', 'pan aroma', 'pan aromas',
+        'divine sutra', 'shubhkart', 'om bhakti', 'mangaldeep', 'incense', 'kapoor',
+        'dani', 'aarti', 'chowki', 'kumkum', 'kum kum', 'roli', 'kalash', 'shringar',
+        'laddu gopal', 'assan', 'aasan', 'idol', 'murti', 'statue', 'rangoli',
+        'bandhanwar', 'mala', 'decorative', 'showpiece', 'wall hanging', 'shagun',
+        'string light', 'fairy light', 'rice light', 'led light'
       ]
     }
   ];
@@ -253,6 +279,8 @@
   CATEGORIES.forEach(cat => {
     cat.regexes = (cat.keywords || []).map(kw => new RegExp('\\b' + kw.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&') + '\\b', 'i'));
   });
+
+  const INITIAL_END_PAGE = 6;
 
   // --- State ---
   let state = {
@@ -266,7 +294,9 @@
     products: [],
     loading: false,
     loadingMore: false,
-    currentPage: 3,
+    errorMsg: '',
+    fetchSeq: 0,
+    currentPage: INITIAL_END_PAGE,
     currentDepartment: 'groceries',
     deliveryInfo: null
   };
@@ -751,11 +781,13 @@
     }
   }
 
-  async function fetchDeals(startPage = 1, endPage = 3, append = false) {
+  async function fetchDeals(startPage = 1, endPage = INITIAL_END_PAGE, append = false) {
+    const seq = ++state.fetchSeq;
     if (append) {
       state.loadingMore = true;
     } else {
       state.loading = true;
+      state.errorMsg = '';
       state.currentPage = endPage;
     }
     renderList();
@@ -763,9 +795,11 @@
     try {
       if (!state.deliveryInfo) {
         const loc = await resolveLogistics(state.pincode);
+        if (seq !== state.fetchSeq) return;
         state.city = loc.city;
         state.stateName = loc.state;
         state.deliveryInfo = await fetchDeliveryPromise(loc);
+        if (seq !== state.fetchSeq) return;
         state.locCoords = loc;
       }
 
@@ -783,7 +817,9 @@
       }
 
       const newFetched = [];
+      let lastError = '';
       for (let p = startPage; p <= endPage; p++) {
+        // Note: JioMart Vertex API currently caps responses at ~12 items/page regardless of page_size.
         const params = new URLSearchParams({
           f: fParts.join(':::'),
           page_id: '*',
@@ -810,8 +846,13 @@
           }
         });
 
-        if (!res.ok) break;
+        if (seq !== state.fetchSeq) return;
+        if (!res.ok) {
+          lastError = `JioMart API returned HTTP ${res.status} on page ${p}.`;
+          break;
+        }
         const data = await res.json();
+        if (seq !== state.fetchSeq) return;
         const items = data?.items || [];
         if (!items.length) break;
 
@@ -839,6 +880,7 @@
           const l1Slug = hierarchy.l1_category?.slug || '';
           const l2Slug = hierarchy.l2_category?.slug || '';
           const l3Slug = hierarchy.l3_category?.slug || '';
+          const deptSlug = (hierarchy.department?.slug || it.department || dept || '').toLowerCase();
 
           // Quantity
           const qtyVal = it['net-quantity-value'] || it.net_quantity || '';
@@ -846,7 +888,7 @@
           const quantity = qtyVal ? `${qtyVal} ${qtyUnit}`.trim() : '';
 
           newFetched.push({
-            uid: it.uid,
+            uid: String(it.uid || productUrl || name),
             name,
             brand,
             effectivePrice,
@@ -860,6 +902,7 @@
             l1Slug,
             l2Slug,
             l3Slug,
+            deptSlug,
             rawCategories: (it.categories || []).map(c => c.name || '')
           });
         }
@@ -867,19 +910,93 @@
         if (!data?.page?.has_next) break;
       }
 
+      if (seq !== state.fetchSeq) return;
+      state.errorMsg = lastError;
+
       if (append) {
-        state.products = state.products.concat(newFetched);
+        const seen = new Set(state.products.map(p => String(p.uid)));
+        for (const item of newFetched) {
+          const id = String(item.uid);
+          if (!seen.has(id)) {
+            seen.add(id);
+            state.products.push(item);
+          }
+        }
         state.currentPage = endPage;
       } else {
-        state.products = newFetched;
+        const seen = new Set();
+        state.products = newFetched.filter(item => {
+          const id = String(item.uid);
+          if (seen.has(id)) return false;
+          seen.add(id);
+          return true;
+        });
       }
     } catch (err) {
+      if (seq !== state.fetchSeq) return;
       console.error('[JioMart Deals] Fetch error:', err);
+      state.errorMsg = `Could not reach JioMart API (${err?.message || 'network error'}).`;
     } finally {
-      state.loading = false;
-      state.loadingMore = false;
-      renderList();
+      if (seq === state.fetchSeq) {
+        state.loading = false;
+        state.loadingMore = false;
+        renderList();
+      }
     }
+  }
+
+  // --- Deterministic Category Classification (matches bot deal_differ.py) ---
+  function classifyCategoryId(p) {
+    const l1 = (p.l1Slug || '').toLowerCase();
+    const l2 = (p.l2Slug || '').toLowerCase();
+    const l3 = (p.l3Slug || '').toLowerCase();
+    const dept = (p.deptSlug || '').toLowerCase();
+
+    const poojaCat = CATEGORIES.find(c => c.id === 'pooja');
+    if (
+      l1 === 'school-office-stationery' ||
+      (poojaCat.l2Slugs && poojaCat.l2Slugs.includes(l2)) ||
+      (poojaCat.l3Slugs && poojaCat.l3Slugs.includes(l3))
+    ) {
+      return 'pooja';
+    }
+    if (['personal-care', 'beauty', 'mom-baby-care'].includes(l1)) {
+      return 'personal';
+    }
+    if (l1 === 'cooking-essentials' && l2 !== 'dry-fruits-nuts') {
+      return 'staples';
+    }
+    if (['biscuits-drinks-packaged-foods', 'fresh-l1'].includes(l1) || l2 === 'dry-fruits-nuts') {
+      return 'snacks';
+    }
+    const kitchenL1 = new Set(['home', 'kitchenware-l1', 'tableware-l1', 'disposables']);
+    const kitchenL2 = new Set([
+      'dishwash', 'dining', 'food-wrapping-essentials', 'detergents-cleaners',
+      'home-hygiene', 'cups-mugs-and-more-l2', 'gas-stove', 'fresheners-repellents',
+      'plates-cutlery', 'pots-pans', 'cutlery', 'home-cleaning-tools',
+      'containers-and-storage-l2', 'tissues-napkins', 'barware-l2',
+      'flask-bottle-tiffin-boxes', 'basic-electricals', 'cutting-chopping',
+      'kitchen-tools', 'home-needs', 'furnishing-personal-wear', 'furniture'
+    ]);
+    if (kitchenL1.has(l1) || kitchenL2.has(l2)) {
+      return 'kitchen';
+    }
+    const elecCat = CATEGORIES.find(c => c.id === 'electronics');
+    if (
+      dept === 'electronics' ||
+      (elecCat.l1Slugs && elecCat.l1Slugs.includes(l1)) ||
+      (elecCat.l2Slugs && elecCat.l2Slugs.includes(l2))
+    ) {
+      return 'electronics';
+    }
+
+    // Fallback keyword regex check (Pooja first)
+    const text = `${p.name} ${p.brand} ${(p.rawCategories || []).join(' ')} ${l1} ${l2} ${l3}`.toLowerCase();
+    for (const catId of ['pooja', 'staples', 'snacks', 'kitchen', 'personal', 'electronics']) {
+      const cat = CATEGORIES.find(c => c.id === catId);
+      if (cat?.regexes?.some(rx => rx.test(text))) return catId;
+    }
+    return 'pooja';
   }
 
   // --- Filtering Logic ---
@@ -891,25 +1008,9 @@
       list = list.filter(p => passesSmartCap(p, state.minDiscount));
     }
 
-    // Filter by Category
+    // Filter by deterministic Category bucket
     if (state.selectedCategory !== 'all') {
-      const catObj = CATEGORIES.find(c => c.id === state.selectedCategory);
-      if (catObj) {
-        list = list.filter(p => {
-          if (catObj.id === 'kitchen' && (p.brand?.toLowerCase().includes('pan aroma') || p.l2Slug === 'pooja-needs' || p.l3Slug === 'seasonal-decorations')) {
-            return false;
-          }
-          // Check hierarchy slugs first
-          if (catObj.l1Slugs && catObj.l1Slugs.includes(p.l1Slug)) return true;
-          if (catObj.l2Slugs && catObj.l2Slugs.includes(p.l2Slug)) return true;
-          // Fallback to word-boundary regex
-          if (catObj.regexes && catObj.regexes.length > 0) {
-            const text = `${p.name} ${p.brand} ${p.rawCategories.join(' ')} ${p.l1Slug} ${p.l2Slug}`.toLowerCase();
-            return catObj.regexes.some(rx => rx.test(text));
-          }
-          return false;
-        });
-      }
+      list = list.filter(p => classifyCategoryId(p) === state.selectedCategory);
     }
 
     // Filter by Search Query
@@ -998,7 +1099,7 @@
         state.pincode = input;
         localStorage.setItem('__jm_deals_pin', input);
         state.deliveryInfo = null;
-        fetchDeals(1, 3);
+        fetchDeals(1, INITIAL_END_PAGE);
       } else {
         alert('Please enter a valid 6-digit Indian PIN code.');
       }
@@ -1036,9 +1137,9 @@
         state.selectedCategory = btn.getAttribute('data-cat');
         // If electronics is selected and wasn't fetched yet, trigger fresh fetch
         if (state.selectedCategory === 'electronics' && state.currentDepartment !== 'electronics') {
-          fetchDeals(1, 3);
+          fetchDeals(1, INITIAL_END_PAGE);
         } else if (state.selectedCategory !== 'electronics' && state.currentDepartment === 'electronics') {
-          fetchDeals(1, 3);
+          fetchDeals(1, INITIAL_END_PAGE);
         } else {
           renderList();
         }
@@ -1054,7 +1155,7 @@
 
     // Refresh Button
     document.getElementById('jm-refresh-btn').onclick = () => {
-      fetchDeals(1, 3);
+      fetchDeals(1, INITIAL_END_PAGE);
     };
   }
 
@@ -1079,19 +1180,44 @@
 
     // Update counts
     const countEl = document.getElementById('jm-deal-count');
-    if (countEl) countEl.innerText = `${state.products.length} catalog items scanned`;
+    if (countEl) countEl.innerText = `${state.products.length} items scanned (Pages 1–${state.currentPage})`;
 
     const footerCountEl = document.getElementById('jm-footer-count');
     if (footerCountEl) footerCountEl.innerText = `Showing ${filtered.length} deals`;
 
+    const errorBannerHtml = state.errorMsg
+      ? `<div style="background:rgba(239,68,68,0.15); border:1px solid #ef4444; color:#fca5a5; padding:10px 12px; border-radius:8px; font-size:12px;">⚠️ ${escapeHtml(state.errorMsg)}</div>`
+      : '';
+
     if (filtered.length === 0) {
+      if (state.errorMsg && state.products.length === 0) {
+        listEl.innerHTML = `
+          ${errorBannerHtml}
+          <div class="jm-empty-state">
+            <div class="jm-empty-icon">⚠️</div>
+            <div style="font-weight:600; color:#f8fafc; margin-bottom:4px;">Failed to load deals</div>
+            <div style="font-size:12px;">Please click <b>🔄 Refresh Deals</b> below to retry.</div>
+          </div>
+        `;
+        return;
+      }
       listEl.innerHTML = `
+        ${errorBannerHtml}
         <div class="jm-empty-state">
           <div class="jm-empty-icon">🔍</div>
           <div style="font-weight:600; color:#f8fafc; margin-bottom:4px;">No matching deals found</div>
-          <div style="font-size:12px;">Try selecting "🔥 All Deals", turning off "🛡️ Smart Filter", or lowering the discount threshold.</div>
+          <div style="font-size:12px;">Try selecting "🔥 All Deals", loading more pages, turning off "🛡️ Smart Filter", or lowering the discount threshold.</div>
         </div>
+        <button id="jm-load-more-btn" class="jm-load-more-btn">
+          ${state.loadingMore ? '⏳ Loading next 5 pages...' : '⏩ Load Next 5 Pages'}
+        </button>
       `;
+      const emptyMoreBtn = document.getElementById('jm-load-more-btn');
+      if (emptyMoreBtn && !state.loadingMore) {
+        emptyMoreBtn.onclick = () => {
+          fetchDeals(state.currentPage + 1, state.currentPage + 5, true);
+        };
+      }
       return;
     }
 
@@ -1127,7 +1253,7 @@
       </button>
     `;
 
-    listEl.innerHTML = cardsHtml + loadMoreHtml;
+    listEl.innerHTML = errorBannerHtml + cardsHtml + loadMoreHtml;
 
     // Attach Load More button
     const loadMoreBtn = document.getElementById('jm-load-more-btn');
@@ -1147,7 +1273,7 @@
     }
   });
 
-  // Render initial static shell and fetch page 1..3
+  // Render initial static shell and fetch initial pages (Vertex caps ~12 items/page)
   renderShell();
-  fetchDeals(1, 3);
+  fetchDeals(1, INITIAL_END_PAGE);
 })();

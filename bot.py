@@ -26,12 +26,14 @@ import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Any, Optional, Tuple
 
-# Ensure UTF-8 output
-if sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
-    try:
-        sys.stdout.reconfigure(encoding='utf-8')
-    except Exception:
-        pass
+# Ensure UTF-8 and line-buffered stdout so Render live logs flush immediately
+try:
+    if sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
+        sys.stdout.reconfigure(encoding='utf-8', line_buffering=True)
+    else:
+        sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
 
 # Import core fetcher and database modules
 from jiomart_fetcher import JioMartProductFetcher, resolve_jiomart_location, Colors
@@ -468,7 +470,8 @@ def get_cached_fetcher(pincode: str) -> JioMartProductFetcher:
     # Resolve outside the lock so other PINs aren't blocked by network I/O
     fetcher = JioMartProductFetcher(pincode=pincode, strict_pincode=True)
     if not fetcher.location_resolved:
-        raise RuntimeError(f"Could not resolve PIN {pincode} with JioMart logistics.")
+        detail = f" ({fetcher.location_error})" if fetcher.location_error else ""
+        raise RuntimeError(f"Could not resolve PIN {pincode} with JioMart logistics{detail}.")
 
     ttl = FETCHER_CACHE_TTL if fetcher.delivery_resolved else FETCHER_SHORT_TTL
     with FETCHER_CACHE_LOCK:
@@ -532,10 +535,11 @@ def handle_fetch_deals(
 
     try:
         fetcher = get_cached_fetcher(pincode)
-    except RuntimeError:
+    except RuntimeError as e:
         send_message(
             user_id,
-            f"⚠️ Could not reach JioMart logistics for PIN <code>{escape_html(pincode)}</code> right now. Please try again in a moment."
+            f"⚠️ Could not reach JioMart logistics for PIN <code>{escape_html(pincode)}</code> right now.\n"
+            f"<code>{escape_html(str(e)[:260])}</code>"
         )
         return
 

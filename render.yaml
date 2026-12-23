@@ -7,6 +7,8 @@ services:
     startCommand: python bot.py
     healthCheckPath: /health
     envVars:
+      - key: PYTHONUNBUFFERED
+        value: "1"
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: SEED_USER_ID

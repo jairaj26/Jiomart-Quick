@@ -21,22 +21,28 @@ import urllib.parse
 import urllib.error
 from typing import Dict, List, Any, Optional
 
-# Ensure UTF-8 output encoding
-if sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
+# Ensure UTF-8 output encoding (guarded for pythonw.exe where stdout may be None)
+if sys.stdout is not None and sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
     try:
         sys.stdout.reconfigure(encoding='utf-8')
     except Exception:
         pass
 
-# Import core JioMart fetcher and deal differ
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if "DB_PATH" not in os.environ:
+    os.environ["DB_PATH"] = os.path.join(SCRIPT_DIR, "jiomart_bot.db")
+
+# Import core JioMart fetcher, database, and deal differ
 try:
     from jiomart_fetcher import JioMartProductFetcher, Colors
-    from deal_differ import analyze_and_update_deals
+    from deal_differ import analyze_and_update_deals, get_current_ist_date, DiffType
+    from database import mark_products_alerted_with_price
 except ImportError:
-    # If running from a different directory, add parent dir to path
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    # If running from a different directory, add script dir to path
+    sys.path.insert(0, SCRIPT_DIR)
     from jiomart_fetcher import JioMartProductFetcher, Colors
-    from deal_differ import analyze_and_update_deals
+    from deal_differ import analyze_and_update_deals, get_current_ist_date, DiffType
+    from database import mark_products_alerted_with_price
 
 
 def load_env_file(filepath: str = ".env") -> None:
@@ -234,10 +240,14 @@ def broadcast_deals(
     limit: int = 20,
     max_pages: int = 15,
     in_stock_only: bool = True,
+    dedup: bool = False,
+    daily_digest: bool = False,
     dry_run: bool = False
 ) -> bool:
     """
     Main orchestration function to fetch and broadcast deals.
+    When dedup=True, skips unchanged deals already alerted in the last 7 days
+    and only stamps deals that were successfully sent to Telegram.
     """
     load_env_file()
 
@@ -246,7 +256,9 @@ def broadcast_deals(
     target_chat = chat_id or os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     target_pin = pincode or os.environ.get("JIOMART_PINCODE", "").strip() or None
 
-    print(f"\n{Colors.CYAN}🚀 Initializing JioMart Telegram Deal Notifier...{Colors.RESET}")
+    utc_now = datetime.datetime.now(datetime.timezone.utc)
+    ist_now = utc_now + datetime.timedelta(hours=5, minutes=30)
+    print(f"\n[{ist_now.strftime('%Y-%m-%d %I:%M:%S %p IST')}] {Colors.CYAN}🚀 Initializing JioMart Telegram Deal Notifier...{Colors.RESET}")
 
     if not dry_run and (not token or not target_chat):
         print(f"{Colors.RED}❌ Error: TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is missing.{Colors.RESET}")
@@ -255,7 +267,11 @@ def broadcast_deals(
         return False
 
     # 1. Fetch products (bounded by max_pages since Vertex API caps at ~12 items/page)
-    fetcher = JioMartProductFetcher(pincode=target_pin)
+    fetcher = JioMartProductFetcher(pincode=target_pin, strict_pincode=bool(target_pin))
+    if target_pin and not fetcher.location_resolved:
+        print(f"{Colors.RED}❌ Could not resolve PIN {target_pin} right now. Aborting run.{Colors.RESET}")
+        return False
+
     fetch_pool_size = max(limit * 3, 100)
     result = fetcher.fetch_products(
         department=department,
@@ -267,18 +283,31 @@ def broadcast_deals(
     )
 
     raw_products = result.get("products", [])
-    print(f"{Colors.GREEN}✓ Fetched {len(raw_products)} raw items matching criteria (≥{min_discount}% discount).{Colors.RESET}")
+    print(f"{Colors.GREEN}✓ Fetched {len(raw_products)} raw items matching criteria (≥{min_discount}% discount, {result.get('pages_fetched', 0)} pages, {result.get('error_pages', 0)} errors).{Colors.RESET}")
+
+    if not raw_products and result.get("error_pages", 0) > 0:
+        print(f"{Colors.RED}❌ JioMart API error prevented fetching deals. Skipping notification.{Colors.RESET}")
+        return False
 
     # Pass through smart deal analyzer to filter by discount caps and diff status
     pin_for_diff = fetcher.location_info.get("pincode") or target_pin or "560045"
-    main_deals, stale = analyze_and_update_deals(
+    evaluated_deals, _ = analyze_and_update_deals(
         raw_products,
         pincode=pin_for_diff,
+        is_master_digest=daily_digest,
         commit_alerts=False,
         user_min_discount=min_discount
     )
-    products = main_deals[:limit]
-    print(f"{Colors.GREEN}✓ Filtered to {len(products)} active deals (suppressed static category clutter).{Colors.RESET}")
+    if dedup and not daily_digest:
+        candidates = [d for d in evaluated_deals if d.get("diff_type") != DiffType.STALE]
+    else:
+        candidates = evaluated_deals
+    products = candidates[:limit]
+    print(f"{Colors.GREEN}✓ Filtered to {len(products)} active deals (dedup={dedup}, daily_digest={daily_digest}).{Colors.RESET}")
+
+    if dedup and not products:
+        print(f"{Colors.YELLOW}ℹ️ No new or price-dropped deals since last alert. Skipping Telegram send.{Colors.RESET}")
+        return True
 
     # 2. Format Telegram message
     messages = format_deal_messages(
@@ -313,6 +342,14 @@ def broadcast_deals(
             print(f"{Colors.RED}✗ Failed to send message {idx}/{len(messages)}.{Colors.RESET}")
             all_success = False
 
+    if dedup and all_success and products:
+        alerts = [
+            (str(p.get("uid") or p.get("url") or p.get("name")), float(p.get("effective_price", 0.0)))
+            for p in products
+        ]
+        mark_products_alerted_with_price(alerts, pin_for_diff, get_current_ist_date())
+        print(f"{Colors.GREEN}✓ Recorded {len(alerts)} alerted deals in {os.environ.get('DB_PATH')}.{Colors.RESET}")
+
     return all_success
 
 
@@ -328,22 +365,50 @@ def main():
     parser.add_argument("--min-discount", type=float, default=float(os.environ.get("MIN_DISCOUNT", 60)), help="Minimum discount percentage (default: 60)")
     parser.add_argument("--limit", type=int, default=int(os.environ.get("DEAL_LIMIT", 20)), help="Number of deals to send (default: 20)")
     parser.add_argument("--max-pages", type=int, default=int(os.environ.get("MAX_PAGES", 15)), help="Max API pages to scan (default: 15)")
+    parser.add_argument("--dedup", action="store_true", help="Skip deals already alerted within 7 days and stamp sent deals in SQLite")
+    parser.add_argument("--daily-digest", action="store_true", help="Send full top deals digest regardless of 7-day cooldown")
+    parser.add_argument("--log-file", help="Append stdout/stderr to a log file (ideal for pythonw.exe / Task Scheduler)")
     parser.add_argument("--include-oos", action="store_true", help="Include out-of-stock items")
     parser.add_argument("--dry-run", action="store_true", help="Print the Telegram message preview to console without sending")
 
     args = parser.parse_args()
 
-    success = broadcast_deals(
-        bot_token=args.token,
-        chat_id=args.chat_id,
-        pincode=args.pincode,
-        department=args.dept,
-        min_discount=args.min_discount,
-        limit=args.limit,
-        max_pages=args.max_pages,
-        in_stock_only=not args.include_oos,
-        dry_run=args.dry_run
-    )
+    log_fh = None
+    try:
+        if args.log_file:
+            log_dir = os.path.dirname(os.path.abspath(args.log_file))
+            if log_dir:
+                os.makedirs(log_dir, exist_ok=True)
+            log_fh = open(args.log_file, "a", encoding="utf-8", buffering=1)
+            sys.stdout = log_fh
+            sys.stderr = log_fh
+        elif sys.stdout is None:
+            sys.stdout = open(os.devnull, "w", encoding="utf-8")
+            sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+        success = broadcast_deals(
+            bot_token=args.token,
+            chat_id=args.chat_id,
+            pincode=args.pincode,
+            department=args.dept,
+            min_discount=args.min_discount,
+            limit=args.limit,
+            max_pages=args.max_pages,
+            in_stock_only=not args.include_oos,
+            dedup=args.dedup,
+            daily_digest=args.daily_digest,
+            dry_run=args.dry_run
+        )
+    except Exception as exc:
+        if sys.stderr is not None:
+            print(f"Unhandled notifier exception: {exc}", file=sys.stderr)
+        success = False
+    finally:
+        if log_fh is not None:
+            try:
+                log_fh.close()
+            except Exception:
+                pass
 
     sys.exit(0 if success else 1)
 
